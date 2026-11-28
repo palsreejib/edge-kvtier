@@ -31,7 +31,9 @@ share = {"page_title": "",
 #    context grows toward ~8k by step 10 (the proposal's 3,000 -> 7,800 loop).
 # ---------------------------------------------------------------------------
 
-def search(arg):     
+def search(arg):   
+    keyword = arg.strip().strip('"\'[]').lower()       # clean the model's input
+
     url = 'https://en.wikipedia.org/w/api.php'
     headers = {"User-Agent":  "Friday/1.1 (https://starkindustries.com)"} # Change to a real address when it works! - follow MediaWiki
     params = {"action": "query",
@@ -40,7 +42,7 @@ def search(arg):
               "explaintext": 1,
               "redirects": 1,
               "prop": "extracts",
-              "titles": arg,
+              "titles": keyword,
               }
     r = requests.get(url=url, headers=headers, params=params, timeout=5)
     r.raise_for_status()
@@ -52,7 +54,7 @@ def search(arg):
         params = {"action": "query",
                     "list": "search",
                     "srlimit": 5, #Default=10
-                    "srsearch": arg,
+                    "srsearch": keyword,
                     "format": "json",
                     "formatversion": 2}
         r = requests.get(url=url, headers=headers, params = params, timeout=5)
@@ -71,16 +73,31 @@ def search(arg):
             results = results+split[i] 
         return results
 
-def lookup(arg):       # medium, large output: this is what makes the context grow
-    # TODO: return file contents, truncated to ~1,500 tokens (~6,000 chars)
-    raise NotImplementedError
+def lookup(arg):
+    keyword = arg.strip().strip('"\'[]').lower()       # clean the model's input
 
+    if not share["page_text"]:                          # no page from a search yet
+        return "No page loaded. Use search first."
+
+    sentences = re.split(r"(?<=[.!?])\s+", share["page_text"])
+    matches = [s for s in sentences if keyword in s.lower()]
+
+    if keyword != share["last_keyword"]:                # new keyword: start from the first match
+        share["last_keyword"] = keyword
+        share["position"] = 0
+
+    if not matches:
+        return f"No results for {arg}."
+    if share["position"] >= len(matches):
+        return "No more results."
+
+    i = share["position"]
+    share["position"] += 1                              # next call returns the next match
+    return f"(Result {i + 1} / {len(matches)}) {matches[i]}"
 
 TOOLS = {
-    # "calc": tool_calc,
-    "search_docs": search,
-    "read_file": lookup,
-    # "run_python": tool_run_python,
+    "search": search,
+    "lookup": lookup,
 }
 
 # ---------------------------------------------------------------------------
@@ -188,7 +205,13 @@ def parse_action(text):
 # 4. The loop. tool_gap_ms on row k = time from step k's response arriving to
 #    step k+1's request being sent (tool execution + prompt building).
 # ---------------------------------------------------------------------------
-def run_task(task, platform, backend, log, kv_type):
+def run_task(task, platform, backend, kv_type, log):
+
+    share = {"page_title": "",
+        "page_text": "",
+        "last_keyword": "",
+        "position": 0} 
+
     prompt = start_prompt(task["text"])
     rows = []
     for step in range(1, MAX_STEPS + 1):
