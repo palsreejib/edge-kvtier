@@ -100,10 +100,10 @@ def single_run_decode_error(df: pd.DataFrame, platform: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def build_decode_error_table(csv_paths: list[str],
-                             out_name: str = "decode_error_table.csv") -> pd.DataFrame:
-    """Read every listed CSV, label each row with its platform, then run the
-    per-platform baseline fit and prediction. Writes results/<out_name>."""
+def load_benchmarks(csv_paths: list[str]) -> pd.DataFrame:
+    """Read every listed llama-bench CSV, label each row with its platform and source file, and drop
+    repeated configurations per platform. Pass paths sorted, so a *_rerun file comes after its
+    original and replaces it."""
     frames = []
     for path in csv_paths:
         df = pd.read_csv(path, encoding="utf-8-sig")
@@ -112,11 +112,19 @@ def build_decode_error_table(csv_paths: list[str],
         frames.append(df)
     all_data = pd.concat(frames, ignore_index=True)
 
-    tables = []
-    for platform, df_platform in all_data.groupby("platform", sort=False):
+    deduped = []
+    for _, df_platform in all_data.groupby("platform", sort=False):
         keys = [c for c in DEDUPE_COLS if c in df_platform.columns]
-        # paths are sorted, so a *_rerun file comes after its original and replaces it
-        df_platform = df_platform.drop_duplicates(subset=keys, keep="last")
+        deduped.append(df_platform.drop_duplicates(subset=keys, keep="last"))
+    return pd.concat(deduped, ignore_index=True)
+
+
+def build_decode_error_table(csv_paths: list[str],
+                             out_name: str = "decode_error_table.csv") -> pd.DataFrame:
+    """Read every listed CSV, label each row with its platform, then run the
+    per-platform baseline fit and prediction. Writes results/<out_name>."""
+    tables = []
+    for platform, df_platform in load_benchmarks(csv_paths).groupby("platform", sort=False):
         tables.append(single_run_decode_error(df_platform, platform))
 
     result = pd.concat(tables, ignore_index=True)

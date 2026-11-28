@@ -13,7 +13,10 @@ Horowitz numbers are 45 nm, 0.9 V, DDR3-era. Scale factors map them to our hardw
 TODO: verify every raw value against the paper and fill in the figure/table number.
 """
 
+import csv
 import math
+import warnings
+from pathlib import Path
 
 KIB = 1024
 MIB = 1024 ** 2
@@ -130,3 +133,79 @@ def e_sram_per_byte(size_bytes: float, scenario: str = "e_nominal") -> float:
     i = max(0, min(len(xs) - 2, sum(1 for xi in xs if xi <= x) - 1))
     slope = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i])
     return math.exp(ys[i] + slope * (x - xs[i]))
+
+
+###################################################################################
+#   SIMULATOR CONSTANTS  (model/simulator.py)
+#   None = blank, TODO: fill from benchmarks or literature. The simulator refuses to run a
+#   policy that needs a blank value and names every missing one (or pass it with --set NAME=VALUE).
+#   Values are plain SI numbers (B/s, W, J/op, ...), not the raw/scale dicts above, because they
+#   are not scaled by the energy scenarios. Move a value into E_CONST if it should be.
+###################################################################################
+# Assumed / literature values, the same for every platform.
+SIM_GLOBAL = {
+    "BW_SRAM": None,             # B/s, scratchpad bandwidth. TODO: literature
+    "P_leak_per_MB_SRAM": None,  # W per MB (10^6 B) of scratchpad, leakage. TODO: literature
+    "T_codec": None,             # values/s, hardware codec throughput. TODO: literature
+    "E_HW_OVERHEAD": 1.5,       # dimensionless, hardware codec energy overhead (~1.5 to 2). TODO
+    "E_SW_OVERHEAD": None,       # dimensionless, software codec overhead (> E_HW_OVERHEAD). TODO: cannot be
+                                 # fitted from llama-bench (timing only); needs measured power/energy
+}
+
+# Per-platform values fitted from the benchmarks by model/platform_fit.py, which writes
+# model/platform_constants.csv (one row per platform x constant, with method, sources and fit error).
+# Re-run `python -m model.platform_fit` after adding benchmark runs. A constant missing from the CSV,
+# or left blank there, stays None. Replace a fitted_const(...) call with a number to override it.
+PLATFORM_CONSTANTS_CSV = Path(__file__).resolve().parent / "platform_constants.csv"
+
+
+def load_platform_constants(path: Path = PLATFORM_CONSTANTS_CSV) -> dict[tuple[str, str], float]:
+    """{(platform, name): value} from the fitted-constants CSV. Blank values are skipped.
+    Returns {} if the file does not exist yet."""
+    if not Path(path).exists():
+        return {}
+    out = {}
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if not row["value"].strip():
+                continue
+            try:
+                out[(row["platform"], row["name"])] = float(row["value"])
+            except ValueError:   # warn, don't crash: platform_fit must still be importable to rewrite the file
+                warnings.warn(f"{Path(path).name}: skipping {row['platform']}/{row['name']}, bad value {row['value']!r}")
+    return out
+
+
+_FITTED = load_platform_constants()
+
+
+def fitted_const(platform: str, name: str) -> float | None:
+    """Fitted value from platform_constants.csv, or None if it has not been fitted."""
+    return _FITTED.get((platform, name))
+
+
+SIM_PLATFORM = {
+    p: {"BW_DRAM": fitted_const(p, "BW_DRAM"),            # B/s, effective DRAM bandwidth (f16 decode fit)
+        "compute_rate": fitted_const(p, "compute_rate"),  # FLOP/s, weight matmuls: F_w / compute_rate
+        "attn_rate": fitted_const(p, "attn_rate"),        # FLOP/s, attention over the context: F_attn / attn_rate
+        "C_eff": fitted_const(p, "C_eff"),                # ops/s, software codec rate (q4_0 decode fit)
+        "P_static_DRAM": None}                            # W, DRAM background power. TODO: not in the benchmarks
+    for p in ("cpu", "igpu", "4060")
+}
+
+# Energy per codec operation (J/op), from the M2 op counts. e_f_mul and e_f_add are taken from
+# E_CONST (f16_/f32_ mul/add) using PLATFORM_CODEC_FLOAT, so they are not listed here.
+# intdq = dequantized int size (e.g. int16), intq = quantized int size (e.g. int4).
+CODEC_OP_ENERGY = {
+    "e_bit_op": None,     # J/op, bitwise op (abs via sign mask, pack/unpack). TODO
+    "e_f_cmp": None,      # J/op, float compare (group max). TODO
+    "e_f_div": None,      # J/op, float divide (once per group). TODO
+    "e_f2int": None,      # J/op, float -> int convert. TODO
+    "e_int2fp": None,     # J/op, int -> float convert. TODO
+    "e_intdq_cmp": None,  # J/op, int compare at dequantized width (clamp). TODO
+    "e_intq_add": None,   # J/op, int add at quantized width (offset). TODO
+}
+
+# Float type the codec arithmetic runs in on each platform. Assumption: CPU dequantizes to f32,
+# GPUs to f16. TODO: confirm against the llama.cpp kernels.
+PLATFORM_CODEC_FLOAT = {"cpu": "f32", "igpu": "f16", "4060": "f16"}

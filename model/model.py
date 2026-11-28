@@ -7,7 +7,7 @@ import numpy as np
 try:
     from model.constants import energy_const, e_per_flop, p_static, e_sram_per_byte
 except ModuleNotFoundError:   # run as a plain script: model/ is on sys.path, not the repo root
-    from model.constants import energy_const, e_per_flop, p_static, e_sram_per_byte
+    from constants import energy_const, e_per_flop, p_static, e_sram_per_byte
 
 
 # general constants
@@ -21,13 +21,34 @@ N_HEADS = 24                # query heads per layer for Llama-3.2-3B
 DEFAULT_N_UBATCH = 512      # llama.cpp default micro-batch: prefill runs the model once per chunk of this many tokens
 
 
-# KV size relative to f16, from llama.cpp block formats (32 values per block):
-# f16 = 64 B, q8_0 = 32 B + 2 B scale = 34 B, q4_0 = 16 B + 2 B scale = 18 B.
-CODEC_RATIO = {
-    "f16": 1.0,
-    "q8_0": 34 / 64,
-    "q4_0": 18 / 64
+B_OG = 2                    # bytes per original (uncompressed) KV value: f16
+
+
+@dataclass(frozen=True)
+class KVFormat:
+    """KV storage format, from llama.cpp block formats (g values per block, one f16 scale per block).
+    g      : group (block) size. Must divide d_head and be a power of 2.
+    b_q    : bytes per quantized value (0.5 for 4-bit)
+    b_meta : bytes of metadata per group (one f16 scale = 2 B)"""
+    name: str
+    g: int
+    b_q: float
+    b_meta: float
+
+    def codec_ratio(self, b_og: float = B_OG) -> float:
+        """r = compressed bytes / f16 bytes, metadata included."""
+        return (self.b_q * self.g + self.b_meta) / (b_og * self.g)
+
+
+# f16 = 64 B per 32 values, q8_0 = 32 B + 2 B scale = 34 B, q4_0 = 16 B + 2 B scale = 18 B.
+KV_FORMATS = {
+    "f16":  KVFormat("f16",  g=32, b_q=2.0, b_meta=0.0),
+    "q8_0": KVFormat("q8_0", g=32, b_q=1.0, b_meta=2.0),
+    "q4_0": KVFormat("q4_0", g=32, b_q=0.5, b_meta=2.0),
 }
+
+# KV size relative to f16 (kept for count/time model callers): f16 = 1, q8_0 = 34/64, q4_0 = 18/64.
+CODEC_RATIO = {name: fmt.codec_ratio() for name, fmt in KV_FORMATS.items()}
 
 
 @dataclass(frozen=True)
@@ -40,12 +61,13 @@ class ModelConfig:
     weights_bytes: int          # total bytes of weights (file size)
     n_heads: int = N_HEADS      # number of query heads
     n_params: float = N_PARAMS  # parameter count (for weight FLOPs = 2 * n_params per token)
+    b_og: int = B_OG            # bytes per original KV value (f16)
 
     @property
     def kv_tok_bytes_f16(self) -> float:
         """KV bytes stored per token (K and V, all layers) at f16 precision."""
-        # first 2 for K and V. Second 2 for 2 bytes in f16 precision
-        return 2 * self.n_layers * self.n_kv * self.d_head * 2
+        # first 2 for K and V. b_og = 2 bytes in f16 precision
+        return 2 * self.n_layers * self.n_kv * self.d_head * self.b_og
 
     @property
     def attn_flops_coeff(self) -> float:
@@ -143,12 +165,21 @@ def decode_run_flops(ref_model: ModelConfig, depth_start_toks: int, n_run_toks: 
     return 2 * ref_model.n_params * n + ref_model.attn_flops_coeff * depth_sum
 
 
-def transformer_flops(ref_model: ModelConfig, n_new_toks: int, n_cached_toks: int) -> float:
-    """FLOPs for decode and prefill, assumes flash attention doesn't compute any extra values in its tiles"""
+def weight_flops(ref_model: ModelConfig, n_new_toks: int) -> float:
+    """F_w = 2 * P * n: weight matmul FLOPs for n new tokens."""
+    return 2 * ref_model.n_params * n_new_toks
+
+
+def attn_flops(ref_model: ModelConfig, n_new_toks: int, n_cached_toks: int) -> float:
+    """F_attn = n_layers * n_h * 4 * d_head * sum(L), L = C+1 .. C+N (causal: new token i sees C + i keys).
+    sum(L) = N*C + N(N+1)/2 = N(N + 2C + 1)/2. Assumes flash attention computes no extra values in its tiles."""
     N, C = n_new_toks, n_cached_toks
-    weight_flops = 2 * ref_model.n_params * N
-    attn_flops = ref_model.attn_flops_coeff * N * (N + 2*C + 1)
-    return weight_flops + attn_flops
+    return ref_model.attn_flops_coeff * N * (N + 2*C + 1) / 2
+
+
+def transformer_flops(ref_model: ModelConfig, n_new_toks: int, n_cached_toks: int) -> float:
+    """F_w + F_attn for one forward pass of n_new_toks on top of n_cached_toks (a prefill chunk or a decode token)."""
+    return weight_flops(ref_model, n_new_toks) + attn_flops(ref_model, n_new_toks, n_cached_toks)
 
 
 ###################################################################################
