@@ -30,9 +30,6 @@ share = {"page_title": "",
 #    gap lengths per tool. Keep outputs a few hundred to ~1,500 tokens so the
 #    context grows toward ~8k by step 10 (the proposal's 3,000 -> 7,800 loop).
 # ---------------------------------------------------------------------------
-# def tool_calc(arg):            # fast (~ms)
-#     # TODO: safe arithmetic eval (e.g. ast-based), return the number as a string
-#     raise NotImplementedError
 
 def search(arg):     
     url = 'https://en.wikipedia.org/w/api.php'
@@ -78,9 +75,6 @@ def lookup(arg):       # medium, large output: this is what makes the context gr
     # TODO: return file contents, truncated to ~1,500 tokens (~6,000 chars)
     raise NotImplementedError
 
-# def tool_run_python(arg):      # slow and variable: subprocess with a timeout (e.g. run pytest)
-#     # TODO: subprocess.run([...], capture_output=True, timeout=60); return stdout/stderr tail
-#     raise NotImplementedError
 
 TOOLS = {
     # "calc": tool_calc,
