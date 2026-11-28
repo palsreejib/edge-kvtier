@@ -102,19 +102,65 @@ Action: <tool name>
 Action Input: <argument>
 Observation: <tool result, written by the system>
 ... (repeat Thought/Action/Action Input/Observation as needed)
-Thought: I know the answer.
+Thought: <final reasoning>
 Final Answer: <answer>
 
 Tools:
-- search: searches local documents, returns snippets
-- lookup: returns the contents of a file
+- search: input is an entity name; returns the first sentences of its Wikipedia page, or similar page titles if no page has that exact name
+- lookup: input is a keyword; returns the next sentence containing it in the page from the last search
 
-TODO: add 1-2 full worked examples here. A 3B model needs them to follow the format.
+Rules:
+- Use exactly one Action per step, then wait for the Observation.
+- Search with the exact name of a person, place, or thing.
+- If a search fails, search again using one of the similar titles.
+- If the first sentences don't contain what you need, use lookup with a keyword.
+- The Final Answer must be only the answer, in a few words, not a full sentence.
+
+Here are two examples:
+
+Example1:
+Question: What year was the college that Steve Jobs dropped out of founded?
+Thought: I need to find which college Steve Jobs attended, then find when that college was founded.
+Action: search
+Action Input: Steve Jobs
+Observation: Steve Jobs: Steven Paul Jobs was an American businessman, inventor, and investor best known for co-founding the technology company Apple Inc. ...
+Thought: The opening sentences don't mention his college. I'll look up the word college.
+Action: lookup
+Action Input: college
+Observation: (Result 1 / 4) Jobs enrolled at Reed College in Portland, Oregon, in 1972 but dropped out after one semester.
+Thought: He dropped out of Reed College. Now I need to find when Reed College was founded.
+Action: search
+Action Input: Reed College
+Observation: Reed College: Reed College is a private liberal arts college in Portland, Oregon. It was founded in 1908 ...
+Thought: Reed College was founded in 1908.
+Final Answer: 1908
+
+Example2:
+Question: What is the capital of the state where Mount Rainier is located?
+Thought: I need to find which state Mount Rainier is in, then find that state's capital.
+Action: search
+Action Input: Mount Rainier volcano
+Observation: Could not find Mount Rainier volcano. Similar: Mount Rainier, Mount Rainier National Park, Little Tahoma Peak, Liberty Cap, Emmons Glacier.
+Thought: The exact page name is Mount Rainier. I'll search for that.
+Action: search
+Action Input: Mount Rainier
+Observation: Mount Rainier: Mount Rainier is a large active stratovolcano in the Cascade Range of the Pacific Northwest in the United States. It is located in Mount Rainier National Park, about 59 miles south-southeast of Seattle, in the state of Washington.
+Thought: Mount Rainier is in the state of Washington. Now I need the capital of Washington.
+Action: search
+Action Input: Washington
+Observation: Washington: Washington most commonly refers to: George Washington, the first president of the United States; Washington (state), a state of the United States; Washington, D.C., the capital of the United States.
+Thought: This is a list of meanings. I need the state, so I'll search for Washington (state).
+Action: search
+Action Input: Washington (state)
+Observation: Washington (state): Washington, officially the State of Washington, is a state in the Pacific Northwest region of the United States. Its capital is Olympia, and its largest city is Seattle.
+Thought: The capital of Washington state is Olympia.
+Final Answer: Olympia
+
 <|eot_id|>"""
 
 def start_prompt(task_text):
     return (SYSTEM
-            + "<|start_header_id|>user<|end_header_id|>\n\n" + task_text + "<|eot_id|>"
+            + "<|start_header_id|>user<|end_header_id|>\n\n" + "Question: " + task_text + "<|eot_id|>"
             + "<|start_header_id|>assistant<|end_header_id|>\n\nThought:")
 
 # ---------------------------------------------------------------------------
@@ -195,13 +241,21 @@ def run_task(task, platform, backend, log, kv_type):
 # ---------------------------------------------------------------------------
 # 5. Tasks: ~10 tasks that each need ~10 tool calls. Multi-hop over local files
 #    works well (find a number in one file, another in a second, compute, verify).
+#    Taken from the HotPotQA dataset
 # ---------------------------------------------------------------------------
-TASKS = [
-    # TODO: {"id": "t01", "text": "...", "answer": "..."},
+TASKS = [{"id": "t01", "text": "What government position was held by the woman who portrayed Corliss Archer in the film Kiss and Tell?", "answer": "Chief of Protocol"},
+         {"id": "t02", "text": "The director of the romantic comedy 'Big Stone Gap' is based in what New York city?", "answer": "Greenwich Village"},
+         {"id": "t03", "text": "2014 S/S is the debut album of a South Korean boy group that was formed by who?", "answer": "YG Entertainment"},
+         {"id": "t04", "text": "The arena where the Lewiston Maineiacs played their home games can seat how many people?", "answer": "3,677"},
+         {"id": "t05", "text": "Who is older, Annie Morton or Terry Richardson?", "answer": "Terry Richardson"},
+         {"id": "t06", "text": "What screenwriter with credits for 'Evolution' co-wrote a film starring Nicolas Cage and Téa Leoni?", "answer": "David Weissman"},
+         {"id": "t07", "text": "What was the father of Kasper Schmeichel voted to be by the IFFHS in 1992?", "answer": "World's Best Goalkeeper"},
+         {"id": "t08", "text": "Seven Brief Lessons on Physics was written by an Italian physicist that has worked in France since what year?", "answer": "2000"},
+         {"id": "t09", "text": "Ralph Hefferline was a psychology professor at a university that is located in what city?", "answer": "New York City"},
+         {"id": "t10", "text": "Where is the company that Sachin Warrier worked for as a software engineer headquartered?", "answer": "Mumbai"},
 ]
 
 def check(answer, expected):
-    # TODO: loose match (numbers within tolerance, or substring)
     return answer is not None and expected.lower() in answer.lower()
 
 FIELDS = ["task_id", "step", "platform", "backend", "kv_type", "ctx_tokens", "cached_tokens", "new_tokens",
