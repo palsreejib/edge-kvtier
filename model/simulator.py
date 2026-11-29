@@ -4,7 +4,7 @@ Replays an agent trace (one CSV row per agent step) through:
     M1  SRAM prefix scratchpad      m1_cost_chunk()   where KV lives, bytes per level, KV movement energy
     M2  KV codec                    m2_cost_chunk()   encode/decode time and energy, bytes saved
     base model                      base_cost_chunk() FLOPs, compute time and energy
-    M3  tool-gap tier controller    GapPolicy         hook only for now (KEEP / DROP baselines)
+    M3  tool-gap tier controller    TierController    per gap: RETAIN/GATE the SRAM, KEEP/EVICT/DROP the DRAM KV
 The coordinator (TraceSimulator) owns the trace loop, the chunk loop, the T and S state, combining
 times, leakage, energy totals and the outputs. The per-step M1/M2 functions (m1_step_cost,
 m2_step_cost) are for standalone testing only; the coordinator calls only the per-chunk functions.
@@ -103,6 +103,16 @@ class SimParams:
     e_int2fp: float | None = None
     e_intdq_cmp: float | None = None
     e_intq_add: float | None = None
+    # M3: tool-gap tier (retention, flash)
+    p_ret_DRAM: float | None = None         # W per GB of DRAM holding KV during a gap (B1 pays it too)
+    BW_flash_rd: float | None = None        # B/s
+    BW_flash_wr: float | None = None        # B/s
+    a_rd: float | None = None               # s, fixed latency per flash reload
+    a_wr: float | None = None               # s, fixed latency per flash save
+    e_flash_rd: float | None = None         # J/byte (default: e_ssd under the scenario)
+    e_flash_wr: float | None = None         # J/byte (default: e_ssd under the scenario)
+    P_flash_active: float | None = None     # W while flash reads/writes (0 = folded into e_flash)
+    DRAM_KV_budget: float | None = None     # bytes of DRAM the KV may use (inf = unbounded)
 
     def codec_op_energy(self) -> dict[str, float]:
         return {k: getattr(self, k) for k in CODEC_OP_KEYS}
@@ -133,6 +143,7 @@ def load_params(platform: str, sp_bytes: int = 0, scenario: str = "e_nominal",
     vals["e_per_b_moved_SRAM"] = e_sram_per_byte(sp_bytes, scenario) if sp_bytes > 0 else None
     vals["e_per_flop"] = e_per_flop(platform, scenario)
     vals["P_static"] = p_static(platform, scenario)
+    vals["e_flash_rd"] = vals["e_flash_wr"] = energy_const("e_ssd", scenario)   # pure assumption; override with --set
     for name, value in (overrides or {}).items():
         if name not in PARAM_NAMES:
             raise ValueError(f"Unknown constant '{name}'. Settable names: {', '.join(PARAM_NAMES)}")
@@ -147,7 +158,7 @@ def load_params(platform: str, sp_bytes: int = 0, scenario: str = "e_nominal",
 #   POLICIES
 ###################################################################################
 POLICY_NAMES = ("B0", "B1", "P", "P-M1", "P-M2", "P-M3", "CAL")
-P_GAP_POLICY = "keep"   # TODO(M3): set to the M3 controller's name once it is registered in GAP_POLICIES
+P_GAP_POLICY = "m3"     # M3 tier controller (TierController); P-M3 uses "keep"
 
 
 @dataclass(frozen=True)
@@ -196,9 +207,15 @@ def make_policy(name: str, sp_bytes: int = 0, sw_codec: bool = False, fused_kern
                         gap_policy=gap_policy or gap, sw_codec=sw_codec, fused_kernel=fused_kernel, chunk=chunk)
 
 
-def required_params(policy: PolicyConfig, uses_codec: bool) -> list[str]:
-    """Constants this policy actually touches. uses_codec: some step runs with r != 1."""
+def required_params(policy: PolicyConfig, uses_codec: bool, holds_kv: bool = True,
+                    uses_m3: bool = False) -> list[str]:
+    """Constants this policy actually touches. uses_codec: some step runs with r != 1.
+    holds_kv: KV survives tool gaps (any gap policy but drop) -> DRAM retention. uses_m3: TierController."""
     need = ["BW_DRAM", "e_per_b_moved_DRAM", "compute_rate", "attn_rate", "e_per_flop", "P_static", "P_static_DRAM"]
+    if holds_kv:
+        need += ["p_ret_DRAM"]
+    if uses_m3:
+        need += list(M3_PARAMS)
     if policy.sp_bytes > 0:
         need += ["BW_SRAM", "e_per_b_moved_SRAM", "P_leak_per_MB_SRAM"]
     if uses_codec:
@@ -207,8 +224,9 @@ def required_params(policy: PolicyConfig, uses_codec: bool) -> list[str]:
     return need
 
 
-def check_params(params: SimParams, policy: PolicyConfig, platform: str, uses_codec: bool) -> None:
-    missing = [n for n in required_params(policy, uses_codec) if getattr(params, n) is None]
+def check_params(params: SimParams, policy: PolicyConfig, platform: str, uses_codec: bool,
+                 holds_kv: bool = True, uses_m3: bool = False) -> None:
+    missing = [n for n in required_params(policy, uses_codec, holds_kv, uses_m3) if getattr(params, n) is None]
     if missing:
         raise MissingConstantError(
             f"Policy {policy.name} on platform '{platform}' needs constants that are blank in "
@@ -481,16 +499,17 @@ def sram_leak_power(params: SimParams, sp_bytes: int) -> float:
 
 
 class KeepGap(GapPolicy):
-    """B1 gap behaviour, and the placeholder for P until M3 lands: KV stays put through the gap.
-    Pinned SRAM keeps leaking; DRAM KV is held (no retention energy term until M3 adds p_ret_DRAM)."""
+    """B1 gap behaviour (and P-M3): KV stays put through the gap. Pinned SRAM keeps leaking; DRAM KV pays
+    retention p_ret_DRAM per GB held (spec: B1 must pay retention too, or the comparison with P is unfair)."""
     name = "keep"
 
     def decide(self, ctx: GapContext):
         return "KEEP"
 
     def apply(self, decision, ctx: GapContext, g_s: float, next_cached_tokens: int) -> GapOutcome:
-        return GapOutcome(e_gap_kv=sram_leak_power(ctx.params, ctx.sp_bytes) * g_s,
-                          kv_bytes_held_dram=ctx.kv_tok_bytes * (ctx.T_end - ctx.S), decision="KEEP")
+        held = ctx.kv_tok_bytes * (ctx.T_end - ctx.S)
+        e = sram_leak_power(ctx.params, ctx.sp_bytes) * g_s + ctx.params.p_ret_DRAM * (held / 1e9) * g_s
+        return GapOutcome(e_gap_kv=e, kv_bytes_held_dram=held, decision="KEEP")
 
 
 class DropGap(GapPolicy):
@@ -505,12 +524,249 @@ class DropGap(GapPolicy):
         return GapOutcome(drop_kv=True, s_start=0, decision="DROP")
 
 
-# TODO(M3): register the tier controller, e.g. GAP_POLICIES["m3"] = TierController, then set P_GAP_POLICY.
 GAP_POLICIES: dict[str, Callable[[], GapPolicy]] = {"keep": KeepGap, "drop": DropGap}
 
 
 def register_gap_policy(name: str, factory: Callable[[], GapPolicy]) -> None:
     GAP_POLICIES[name] = factory
+
+
+###################################################################################
+#   M3: TOOL-GAP TIER CONTROLLER
+###################################################################################
+M3_POLICY_NAMES = ("m3", "m3_oracle")
+M3_PARAMS = ("p_ret_DRAM", "BW_flash_rd", "BW_flash_wr", "a_rd", "a_wr", "e_flash_rd", "e_flash_wr",
+             "P_flash_active", "DRAM_KV_budget")
+D1_CHOICES = ("RETAIN", "GATE")
+D2_CHOICES = ("KEEP", "EVICT", "DROP")
+
+
+@dataclass
+class M3Plan:
+    """What decide() chose for gap k, plus the numbers apply() needs. Built at the end of step k."""
+    d1: str                 # "RETAIN", "GATE" or "NONE" (no pinned tokens / no scratchpad)
+    d2: str                 # "KEEP", "EVICT" or "DROP"
+    g_hat: float            # predicted gap (s)
+    B_sram: float           # pinned KV bytes (no DRAM copy, M1 assumption)
+    B: float                # KV bytes D2 decides about (DRAM part, + SRAM part if gated)
+    t_w: float = 0.0        # EVICT: DRAM -> flash time (s)
+    t_r: float = 0.0        # EVICT: flash -> DRAM time (s)
+    margin: float = 0.0     # EVICT: safety margin on reload start (s)
+    est: dict = field(default_factory=dict)   # estimated energy / penalty of every option (logged)
+
+
+class TierController(GapPolicy):
+    """M3: per gap, decide where the idle KV waits (spec 'M3 (Tier controller)').
+
+    D1 (SRAM tier): RETAIN the S pinned tokens (leaks) or GATE (write back to DRAM, power the
+                    scratchpad off, the coordinator refills it before step k+1's first chunk).
+    D2 (DRAM tier): KEEP (DRAM retention energy), EVICT to flash and prefetch back before step k+1,
+                    or DROP (step k+1 re-prefills everything).
+
+    Gap length is predicted per tool with an EWMA (or the actual gap, predictor="oracle").
+    Estimates in decide() use the same cost formulas the coordinator / apply() charge, so the
+    controller chooses on the numbers it is billed with.
+
+    Deviations from the written spec (to review):
+      * GATE refill cost = DRAM read + SRAM write + background power for the refill time, because that
+        is what TraceSimulator._refill() charges (the spec counted only the SRAM write).
+      * EVICT reload start: if the next request arrives before the planned start t_s, the reload starts
+        at the arrival, so t_exposed = max(0, min(t_s, g) + t_r - g) <= t_r.
+      * DROP discards both tiers, so it overrides D1 (no write-back, no leakage).
+      * Tool names are lower-cased for the predictor (the harness writes the model's spelling).
+    """
+
+    def __init__(self, predictor: str = "ewma", alpha: float = 0.5, g0: float = 0.0,
+                 margin_frac: float = 0.1, slack: float = 0.0,
+                 force_d1: str | None = None, force_d2: str | None = None):
+        if predictor not in ("ewma", "oracle"):
+            raise ValueError("predictor must be 'ewma' or 'oracle'")
+        if not 0 < alpha <= 1:
+            raise ValueError("alpha must be in (0, 1]")
+        if force_d1 not in (None, *D1_CHOICES) or force_d2 not in (None, *D2_CHOICES):
+            raise ValueError(f"force_d1 in {D1_CHOICES}, force_d2 in {D2_CHOICES}")
+        self.predictor, self.alpha, self.g0 = predictor, alpha, g0
+        self.margin_frac, self.slack = margin_frac, slack
+        self.force_d1, self.force_d2 = force_d1, force_d2
+        self.gap_pred: dict[str, float] = {}
+        self.n_seen: dict[str, int] = {}
+
+    @property
+    def name(self) -> str:
+        n = "m3_oracle" if self.predictor == "oracle" else "m3"
+        knobs = []
+        if self.predictor == "ewma" and self.alpha != 0.5:
+            knobs.append(f"a={self.alpha:g}")
+        if self.predictor == "ewma" and self.g0 != 0.0:
+            knobs.append(f"g0={self.g0:g}")
+        if self.margin_frac != 0.1:
+            knobs.append(f"m={self.margin_frac:g}")
+        if self.slack != 0.0:
+            knobs.append(f"slack={self.slack:g}")
+        if self.force_d1 or self.force_d2:
+            knobs.append(f"force={self.force_d1 or '*'}+{self.force_d2 or '*'}")
+        return n + (f"({','.join(knobs)})" if knobs else "")
+
+    def reset_task(self) -> None:
+        """The gap predictor is kept across tasks (tools behave the same in every task)."""
+
+    # ---- predictor -----------------------------------------------------------------
+    @staticmethod
+    def _key(tool: str) -> str:
+        return str(tool).strip().lower()
+
+    def predict(self, ctx: GapContext) -> float:
+        if self.predictor == "oracle":
+            return ctx.tool_gap_ms / 1000
+        return self.gap_pred.get(self._key(ctx.tool_name), self.g0)
+
+    def update(self, tool: str, g: float) -> None:
+        k = self._key(tool)
+        self.gap_pred[k] = self.alpha * g + (1 - self.alpha) * self.gap_pred.get(k, self.g0)
+        self.n_seen[k] = self.n_seen.get(k, 0) + 1
+
+    # ---- shared cost pieces (used by decide() for estimates and apply() for charges) ----
+    @staticmethod
+    def _leak(ctx: GapContext) -> float:
+        return sram_leak_power(ctx.params, ctx.sp_bytes)
+
+    @staticmethod
+    def _retain_dram(prm: SimParams, B: float, t: float) -> float:
+        return prm.p_ret_DRAM * (B / 1e9) * t
+
+    @staticmethod
+    def _writeback_energy(prm: SimParams, B_sram: float) -> float:
+        """GATE now: read the pinned KV out of SRAM, write it to DRAM."""
+        return B_sram * (prm.e_per_b_moved_SRAM + prm.e_per_b_moved_DRAM)
+
+    def _refill_estimate(self, ctx: GapContext, B_sram: float) -> float:
+        """GATE at step k+1: mirrors TraceSimulator._refill (DRAM read + SRAM write + background power)."""
+        prm = ctx.params
+        t = max(B_sram / prm.BW_DRAM, B_sram / prm.BW_SRAM)
+        P_bg = self._leak(ctx) + prm.P_static_DRAM + prm.P_static
+        return B_sram * (prm.e_per_b_moved_DRAM + prm.e_per_b_moved_SRAM) + P_bg * t
+
+    @staticmethod
+    def _evict_times(prm: SimParams, B: float) -> tuple[float, float]:
+        return prm.a_wr + B / prm.BW_flash_wr, prm.a_rd + B / prm.BW_flash_rd
+
+    @staticmethod
+    def _evict_move_energy(prm: SimParams, B: float) -> float:
+        """DRAM -> flash and flash -> DRAM, per byte."""
+        return B * (prm.e_per_b_moved_DRAM + prm.e_flash_wr) + B * (prm.e_flash_rd + prm.e_per_b_moved_DRAM)
+
+    # ---- decide: end of step k, only what is known then ------------------------------
+    def decide(self, ctx: GapContext) -> M3Plan:
+        prm = ctx.params
+        g_hat = self.predict(ctx)
+        B_sram = ctx.kv_tok_bytes * ctx.S
+        B_dram = ctx.kv_tok_bytes * (ctx.T_end - ctx.S)
+        est: dict[str, float] = {}
+
+        # D1: SRAM tier
+        if ctx.S <= 0 or ctx.sp_bytes <= 0:
+            d1 = "NONE"
+        else:
+            E_retain = self._leak(ctx) * g_hat
+            E_gate = self._writeback_energy(prm, B_sram) + self._refill_estimate(ctx, B_sram)
+            est.update(E_retain=E_retain, E_gate=E_gate)
+            d1 = self.force_d1 or ("GATE" if E_gate < E_retain else "RETAIN")
+        B = B_dram + (B_sram if d1 == "GATE" else 0.0)
+
+        # D2: DRAM tier. Each option -> (energy, penalty) or None if infeasible.
+        opts: dict[str, tuple[float, float] | None] = {}
+        keep_ok = B <= prm.DRAM_KV_budget
+        opts["KEEP"] = (self._retain_dram(prm, B, g_hat), 0.0) if keep_ok else None
+
+        margin = self.margin_frac * g_hat
+        t_w, t_r = self._evict_times(prm, B) if B > 0 else (0.0, 0.0)
+        E_evict = (self._evict_move_energy(prm, B) + self._retain_dram(prm, B, t_w + t_r)
+                   + prm.P_flash_active * (t_w + t_r))
+        evict_fits = B > 0 and t_w + t_r + margin <= g_hat
+        opts["EVICT"] = (E_evict, 0.0) if evict_fits else None
+
+        t_pf, E_pf = ctx.cold_prefill_cost(ctx.T_end)
+        opts["DROP"] = (E_pf, t_pf)
+        est.update(E_keep=opts["KEEP"][0] if opts["KEEP"] else float("nan"), E_evict=E_evict,
+                   E_drop=E_pf, t_drop=t_pf, t_w=t_w, t_r=t_r)
+
+        if self.force_d2:
+            d2 = self.force_d2
+        else:
+            ok = {k: v for k, v in opts.items() if v is not None and v[1] <= self.slack}
+            if ok:
+                d2 = min(ok, key=lambda k: ok[k][0])
+            else:   # only when KEEP is over budget: least latency between EVICT (late reload) and DROP
+                pen_evict = max(0.0, t_w + t_r + margin - g_hat) if B > 0 else float("inf")
+                d2 = "EVICT" if pen_evict <= t_pf else "DROP"
+        if d2 == "DROP":
+            d1 = "NONE" if d1 == "NONE" else "GATE"   # everything is discarded; nothing stays powered
+        return M3Plan(d1=d1, d2=d2, g_hat=g_hat, B_sram=B_sram, B=B, t_w=t_w, t_r=t_r, margin=margin, est=est)
+
+    # ---- apply: when step k+1 is costed, with the actual gap ---------------------------
+    def apply(self, plan: M3Plan, ctx: GapContext, g_s: float, next_cached_tokens: int) -> GapOutcome:
+        prm, o = ctx.params, GapOutcome()
+        e = 0.0
+        t_exposed = 0.0
+
+        if plan.d2 == "DROP":
+            o.drop_kv, o.s_start = True, 0
+            o.kv_bytes_held_dram, o.kv_byte_s = 0.0, 0.0
+        else:
+            # D1
+            if plan.d1 == "RETAIN":
+                e += self._leak(ctx) * g_s
+            elif plan.d1 == "GATE":
+                e += self._writeback_energy(prm, plan.B_sram)
+                o.b_reload_sram += plan.B_sram          # read out of SRAM
+                o.b_reload_dram += plan.B_sram          # written to DRAM
+                o.s_start = 0                           # coordinator refills SRAM before step k+1
+            B = plan.B
+            # D2
+            if plan.d2 == "KEEP" or B <= 0:
+                e += self._retain_dram(prm, B, g_s)
+                o.kv_bytes_held_dram, o.kv_byte_s = B, B * g_s
+            elif g_s < plan.t_w:                        # EVICT aborted: gap ended mid-write
+                partial = min(B, prm.BW_flash_wr * g_s)
+                e += (partial * (prm.e_per_b_moved_DRAM + prm.e_flash_wr) + self._retain_dram(prm, B, g_s)
+                      + prm.P_flash_active * g_s)
+                o.b_flash_wr, o.b_reload_dram = partial, partial
+                o.kv_bytes_held_dram, o.kv_byte_s = B, B * g_s
+            else:                                       # EVICT completed
+                t_s = max(plan.t_w, plan.g_hat - plan.t_r - plan.margin)   # planned reload start
+                t_start = min(t_s, g_s)                 # next request arrived early -> start now
+                t_exposed = max(0.0, t_start + plan.t_r - g_s)
+                resident = plan.t_w + max(0.0, g_s - t_start)
+                e += (self._evict_move_energy(prm, B) + self._retain_dram(prm, B, resident)
+                      + prm.P_flash_active * (plan.t_w + plan.t_r))
+                o.b_flash_wr, o.b_flash_rd = B, B
+                o.b_reload_dram = o.b_reload_dram + 2 * B   # DRAM read on the way out, write on the way back
+                o.kv_bytes_held_dram, o.kv_byte_s = B, B * resident
+
+        o.e_gap_kv, o.t_exposed = e, t_exposed
+        o.decision = f"{plan.d1}+{plan.d2}"
+        wasted = max(0, ctx.T_end - next_cached_tokens) * ctx.kv_tok_bytes if plan.d2 != "DROP" else 0.0
+        o.log = {"g_hat_ms": plan.g_hat * 1e3, "d1": plan.d1, "d2": plan.d2, "B_sram": plan.B_sram,
+                 "B": plan.B, "t_exposed_ms": t_exposed * 1e3, "e_kv_mJ": e * 1e3, "wasted_bytes": wasted,
+                 **{f"est_{k}": v for k, v in plan.est.items()}}
+        if self.predictor == "ewma":
+            self.update(ctx.tool_name, g_s)
+        return o
+
+
+def make_gap_policy(name: str, **knobs) -> GapPolicy:
+    """Build a gap policy by name. knobs go to TierController (ignored by keep / drop)."""
+    if name == "m3":
+        return TierController(**knobs)
+    if name == "m3_oracle":
+        return TierController(predictor="oracle", **{k: v for k, v in knobs.items() if k not in ("alpha", "g0")})
+    if name not in GAP_POLICIES:
+        raise ValueError(f"Unknown gap policy '{name}'. Registered: {list(GAP_POLICIES)}")
+    return GAP_POLICIES[name]()
+
+
+GAP_POLICIES["m3"] = TierController
+GAP_POLICIES["m3_oracle"] = lambda: TierController(predictor="oracle")
 
 
 ###################################################################################
@@ -577,7 +833,8 @@ class TraceSimulator:
         """Fail early, naming every blank constant the run will need."""
         for platform, rows in trace.groupby("platform", sort=False):
             uses_codec = any(self.step_format(k).r != 1.0 for k in rows["kv_type"].unique())
-            check_params(self.params_for(platform), self.policy, platform, uses_codec)
+            check_params(self.params_for(platform), self.policy, platform, uses_codec,
+                         holds_kv=not isinstance(self.gap, DropGap), uses_m3=isinstance(self.gap, TierController))
 
     # ---- one forward pass ------------------------------------------------------------
     def _chunk(self, T: int, S: int, n: int, sf: _StepFormat, prm: SimParams,
@@ -928,14 +1185,27 @@ def main(argv: list[str] | None = None) -> None:
                     help="set a constant (SI units), e.g. --set BW_DRAM=44.2e9. Repeatable.")
     ap.add_argument("--out-dir", default=str(RESULTS_DIR))
     ap.add_argument("--tag", default="", help="free text added to run_id (to keep variants apart)")
+    m3 = ap.add_argument_group("M3 tier controller knobs (gap policy m3 / m3_oracle)")
+    m3.add_argument("--m3-alpha", type=float, default=0.5, help="EWMA weight of the newest gap")
+    m3.add_argument("--m3-g0", type=float, default=0.0, help="prior gap (s) for an unseen tool; 0 forces KEEP")
+    m3.add_argument("--m3-margin", type=float, default=0.1, help="reload safety margin, fraction of g_hat")
+    m3.add_argument("--m3-slack", type=float, default=0.0, help="added latency allowed per step (s)")
+    m3.add_argument("--m3-force", default=None, metavar="D1+D2",
+                    help="force decisions, e.g. RETAIN+KEEP or GATE+DROP (use * to leave one free)")
     a = ap.parse_args(argv)
 
     sp_bytes = a.sp_bytes if a.sp_bytes is not None else int(round(a.sp_mib * MEBI))
     policy = make_policy(a.policy, sp_bytes=sp_bytes, sw_codec=a.sw_codec, fused_kernel=not a.no_fused,
                          chunk=a.chunk, gap_policy=a.gap_policy)
+    gap = None
+    if policy.gap_policy in M3_POLICY_NAMES:
+        f1, f2 = (a.m3_force.split("+") + ["*"])[:2] if a.m3_force else ("*", "*")
+        gap = make_gap_policy(policy.gap_policy, alpha=a.m3_alpha, g0=a.m3_g0, margin_frac=a.m3_margin,
+                              slack=a.m3_slack, force_d1=None if f1 == "*" else f1.upper(),
+                              force_d2=None if f2 == "*" else f2.upper())
     try:
         steps, tasks = simulate(a.trace, policy, scenario=a.scenario, overrides=_parse_overrides(a.set),
-                                out_dir=a.out_dir, tag=a.tag)
+                                out_dir=a.out_dir, tag=a.tag, gap_policy=gap)
     except (MissingConstantError, ValueError) as e:
         raise SystemExit(f"error: {e}")
     stem = Path(a.trace).stem
