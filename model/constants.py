@@ -150,6 +150,15 @@ SIM_GLOBAL = {
     "E_HW_OVERHEAD": 1.5,       # dimensionless, hardware codec energy overhead (~1.5 to 2). TODO
     "E_SW_OVERHEAD": None,       # dimensionless, software codec overhead (> E_HW_OVERHEAD). TODO: cannot be
                                  # fitted from llama-bench (timing only); needs measured power/energy
+    # ---- M3 (tool-gap tier controller). e_flash_rd / e_flash_wr default to E_CONST["e_ssd"] (see load_params).
+    "p_ret_DRAM": None,          # W per GB (10^9 B) of DRAM holding KV during a gap (self-refresh, needs
+                                 # partial-array self-refresh). TODO: literature. B1 and P both pay it
+    "BW_flash_rd": None,         # B/s, flash sequential read. TODO: SSD read test
+    "BW_flash_wr": None,         # B/s, flash sequential write. TODO: SSD write test
+    "a_rd": None,                # s, fixed latency per reload. TODO: fit from M-6 slot restore (t = a + B/BW)
+    "a_wr": None,                # s, fixed latency per save. TODO: fit from M-6 slot save
+    "P_flash_active": 0.0,       # W while flash moves data; 0 = folded into e_flash. Assumption
+    "DRAM_KV_budget": math.inf,  # bytes of DRAM the KV may use. inf = unbounded (capacity case: set it)
 }
 
 # Per-platform values fitted from the benchmarks by model/platform_fit.py, which writes
