@@ -32,7 +32,7 @@ share = {"page_title": "",
 # ---------------------------------------------------------------------------
 
 def search(arg):   
-    keyword = arg.strip().strip('"\'[]').lower()       # clean the model's input
+    keyword = arg.strip().strip('"\'[]')       # clean the model's input
 
     url = 'https://en.wikipedia.org/w/api.php'
     headers = {"User-Agent":  "Friday/1.1 (https://starkindustries.com)"} # Change to a real address when it works! - follow MediaWiki
@@ -60,7 +60,12 @@ def search(arg):
         r = requests.get(url=url, headers=headers, params = params, timeout=5)
         r.raise_for_status()
         results = r.json()["query"]["search"]
-        return results
+        share["page_title"] = ""
+        share["page_text"] = ""
+        titles = [item["title"] for item in results]
+        if not titles:
+            return f"Could not find {keyword}, and no similar pages."
+        return f"Could not find {keyword}. Similar: {', '.join(titles)}."
 
     else:
         text = page["extract"]
@@ -69,8 +74,7 @@ def search(arg):
         share["last_keyword"] = ""
         share["position"] = 0
         split = re.split(r"(?<=[.!?])\s+", text)
-        for i in range(3):
-            results = results+split[i] 
+        results = page["title"] + ": " + " ".join(split[:3])
         return results
 
 def lookup(arg):
@@ -207,10 +211,10 @@ def parse_action(text):
 # ---------------------------------------------------------------------------
 def run_task(task, platform, backend, kv_type, log):
 
-    share = {"page_title": "",
-        "page_text": "",
-        "last_keyword": "",
-        "position": 0} 
+    share["page_title"] = ""
+    share["page_text"] = ""
+    share["last_keyword"] = ""
+    share["position"] = 0 
 
     prompt = start_prompt(task["text"])
     rows = []
