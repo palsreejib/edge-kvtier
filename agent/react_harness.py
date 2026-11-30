@@ -2,10 +2,10 @@
 ReAct trace harness for edge-kvtier (deliverable M-3).
 
 Start the server first (one slot, so every step of a task hits the same KV cache):
-  llama-server.exe -m Llama-3.2-3B-Instruct-Q4_K_M.gguf -c 16384 -np 1 -fa 1 -ngl 99 -dev Vulkan1 --port 8080
+  llama-server.exe -m Llama-3.2-3B-Instruct-Q4_K_M.gguf -c 16384 -np 1 -fa 1 -ctk q4_0 -ctv q4_0 -ngl 99 -dev Vulkan1 --port 8080
   (CPU: drop -ngl/-dev and add -t 16. RTX 4060: -dev Vulkan0.)
 
-Run:  python react_harness.py --platform igpu --backend vulkan --out traces/2026-11-23_igpu.csv
+Run:  python react_harness.py --platform igpu --backend vulkan --kv-type q4_0 --out traces/2026-11-23_igpu.csv
 
 One CSV row per agent step, in the agreed schema:
   task_id, step, platform, backend, ctx_tokens, cached_tokens, new_tokens, out_tokens,
@@ -35,7 +35,7 @@ def search(arg):
     keyword = arg.strip().strip('"\'[]')       # clean the model's input
 
     url = 'https://en.wikipedia.org/w/api.php'
-    headers = {"User-Agent":  "Friday/1.1 (https://starkindustries.com)"} # Change to a real address when it works! - follow MediaWiki
+    headers = {"User-Agent":  "WikiHarnessAgent/1.1 (https://github.com/palsreejib/edge-kvtier; sreejib1945@gmail.com)"} # Change to a real address when it works! - follow MediaWiki
     params = {"action": "query",
               "format": "json",
               "formatversion": 2,
@@ -202,7 +202,7 @@ def parse_action(text):
         return "finish", m.group(1).strip()
     m = re.search(r"Action:\s*(\S+)\s*Action Input:\s*(.*)", text, re.S)
     if m:
-        return m.group(1).strip(), m.group(2).strip()
+        return m.group(1).strip().lower(), m.group(2).strip()
     return None, None
 
 # ---------------------------------------------------------------------------
@@ -255,7 +255,7 @@ def run_task(task, platform, backend, kv_type, log):
         prompt += f"\nObservation: {obs}\nThought:"
         t_next = time.perf_counter()        # next request is sent right after this
 
-        row.update(tool_name=tool, tool_gap_ms=round((t_next - t_resp) * 1000, 2))
+        row.update(tool_name=tool if tool in TOOLS else "unknown", tool_gap_ms=round((t_next - t_resp) * 1000, 2))
         rows.append(row)
     return rows, None
 
@@ -287,13 +287,13 @@ if __name__ == "__main__":
     ap.add_argument("--platform", required=True)   # cpu | igpu | rtx4060
     ap.add_argument("--backend", required=True)    # cpu | vulkan
     ap.add_argument("--out", required=True)
-    ap.add_argument("--kv-type", default="q4_0")
+    ap.add_argument("--kv-type", required=True)
     a = ap.parse_args()
 
     with open(a.out, "w", newline="") as f, open(a.out + ".jsonl", "w") as log:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
-        for task in TASKS:
+        for task in TASKS[:1]:
             # Clear the slot so task N doesn't reuse task N-1's KV beyond the shared system prompt.
             # TODO: decide; simplest is to restart nothing and accept the system-prompt reuse
             # (that's realistic). Note the choice in the run log.
