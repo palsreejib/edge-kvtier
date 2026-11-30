@@ -299,7 +299,7 @@ if __name__ == "__main__":
     with open(a.out, "w", newline="") as f, open(a.out + ".jsonl", "w") as log:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
-        for task in TASKS[:1]:
+        for task in TASKS:
             # Clear the slot so task N doesn't reuse task N-1's KV beyond the shared system prompt.
             # TODO: decide; simplest is to restart nothing and accept the system-prompt reuse
             # (that's realistic). Note the choice in the run log.

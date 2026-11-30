@@ -5,3 +5,6 @@
 
 llama-b11889-bin-*/
 traces/raw/*.jsonl
+
+dumpster
+.vscode
