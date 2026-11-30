@@ -31,6 +31,12 @@ share = {"page_title": "",
 #    context grows toward ~8k by step 10 (the proposal's 3,000 -> 7,800 loop).
 # ---------------------------------------------------------------------------
 
+MAX_OBS_CHARS = 400   # cap on any single observation, so one bad page can't flood the context
+
+def split_sentences(text):
+    pieces = re.split(r"(?<=[.!?])\s+|\n+", text)
+    return [p.strip() for p in pieces if p.strip() and not p.strip().startswith("==")]
+
 def search(arg):   
     keyword = arg.strip().strip('"\'[]')       # clean the model's input
 
@@ -73,8 +79,8 @@ def search(arg):
         share["page_text"] = text
         share["last_keyword"] = ""
         share["position"] = 0
-        split = re.split(r"(?<=[.!?])\s+", text)
-        results = page["title"] + ": " + " ".join(split[:3])
+        split = split_sentences(text)
+        results = (page["title"] + ": " + " ".join(split[:3]))[:MAX_OBS_CHARS]
         return results
 
 def lookup(arg):
@@ -83,7 +89,7 @@ def lookup(arg):
     if not share["page_text"]:                          # no page from a search yet
         return "No page loaded. Use search first."
 
-    sentences = re.split(r"(?<=[.!?])\s+", share["page_text"])
+    sentences = split_sentences(share["page_text"])
     matches = [s for s in sentences if keyword in s.lower()]
 
     if keyword != share["last_keyword"]:                # new keyword: start from the first match
@@ -97,7 +103,7 @@ def lookup(arg):
 
     i = share["position"]
     share["position"] += 1                              # next call returns the next match
-    return f"(Result {i + 1} / {len(matches)}) {matches[i]}"
+    return f"(Result {i + 1} / {len(matches)}) {matches[i][:MAX_OBS_CHARS]}"
 
 TOOLS = {
     "search": search,
