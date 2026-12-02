@@ -2,15 +2,17 @@
 
 Every constant is a plain dict with the same keys:
     unit   : string label of the unit (all values are SI: J/byte, J/op, W)
-    raw    : the source value (Horowitz's number converted to the unit, or our guess)
+    raw    : the source value (a published number converted to the unit, or our guess)
     low, nom, high : dimensionless scale factors. The value actually used is raw * scale.
     source : where raw came from
     label  : "published", "scaled from published", or "pure assumption"
     group  : which scenario column applies ("op", "sram", "dram", "ssd", "static")
 
-Horowitz numbers are 45 nm, 0.9 V, DDR3-era. Scale factors map them to our hardware
-(Intel 4 CPU/iGPU with LPDDR5, RTX 4060 with GDDR6). All scale factors are assumptions.
-TODO: verify every raw value against the paper and fill in the figure/table number.
+Arithmetic and SRAM: 7 nm values from Jouppi et al. (ISCA 2021) Table 2, Google's 7 nm update of the
+Horowitz 45 nm table. Intel 4 is Intel's former "7nm" process, so raw is used as-is (nom = 1.0); the
+low/high columns only cover the node and voltage differences (see N7_SCALE).
+DRAM and SSD: still Horowitz-era / assumed values with large scale factors.
+All scale factors are assumptions.
 """
 
 import csv
@@ -21,44 +23,102 @@ from pathlib import Path
 KIB = 1024
 MIB = 1024 ** 2
 
-HOROWITZ = "Horowitz, 'Computing's Energy Problem', ISSCC 2014, energy table (45 nm, 0.9 V). TODO: fig/table #"
+HOROWITZ = "Horowitz, 'Computing's Energy Problem', ISSCC 2014, energy table (45 nm, 0.9 V). fig 1.1.9"
+JOUPPI = ("Jouppi et al., 'Ten Lessons From Three Generations Shaped Google's TPUv4i', ISCA 2021, "
+          "Table 2 (7 nm)")
 
 # Shared scale columns. value used = raw * scale.
-# Logic: dynamic energy ~ C*V^2. 45 nm/0.9 V -> Intel 4-class at ~0.7 V gives roughly 0.1x to 0.4x.
-OP_SCALE = {"low": 0.1, "nom": 0.2, "high": 0.4}
-# SRAM access energy is dominated by bitlines and wires, which scale worse than logic.
-SRAM_SCALE = {"low": 0.25, "nom": 0.4, "high": 0.7}
+# 7 nm published values (arithmetic, SRAM) applied to Intel 4. nom = 1.0: no node scaling.
+#   low  0.7: Intel 4's density is nearer TSMC 5/4 nm than the TSMC 7 nm measured, so energy is likely lower.
+#   high 1.5: dynamic energy ~ V^2; boosting at ~0.9-1.0 V instead of ~0.75 V costs ~1.4-1.8x.
+N7_SCALE = {"low": 0.7, "nom": 1.0, "high": 1.5}
 # DRAM: raw is ~30 pJ/bit. LPDDR5 / GDDR6 are roughly 4 to 12 pJ/bit.
 DRAM_SCALE = {"low": 0.12, "nom": 0.2, "high": 0.4}
 # Pure assumptions: a factor of 2 either way.
 GUESS_SCALE = {"low": 0.5, "nom": 1.0, "high": 2.0}
+# SRAM leakage: no Intel 4 SRAM leakage data, so raw is a TSMC node's measured leakage and the
+# columns span best to worst case for Intel 4: Base / 2, Base, Base * 3.
+SRAM_LEAK_SCALE = {"low": 0.5, "nom": 1.0, "high": 3.0}
+# DRAM background (standby) power: raw = active standby (IDD3N); low = precharge standby (IDD2N);
+# high = nominal x 1.15 for assumed voltage-regulator loss.
+DDR5_STATIC_SCALE = {"low": 0.5064 / 1.2702, "nom": 1.0, "high": 1.15}
+GDDR6_STATIC_SCALE = {"low": 1.84 / 2.648, "nom": 1.0, "high": 1.15}
+# DRAM self-refresh retention: raw = datasheet max self-refresh (high-temperature / max case), so it is the
+# high column; nominal 0.7x and low 0.5x are pure assumptions.
+DRAM_RET_SCALE = {"low": 0.5, "nom": 0.7, "high": 1.0}
+
+ADVANTECH_DDR5 = ("Advantech SQR-SD5N16G5K6HNAG DDR5-5600 16GB SODIMM datasheet (SK hynix dies; stand-in for our "
+                  "SK hynix 2x8GB hmcg66agbsa092n). VDD=VDDQ=1.1 V, VPP=1.8 V; currents assumed per module")
+SAMSUNG_GDDR6 = ("Samsung K4Z80325BC GDDR6 8Gb datasheet, 1.35 V (16 Gbps), VPP=1.8 V with IPP 10 mA; x4 chips "
+                 "(RTX 4060 laptop: 4 x 2GB, 32-bit each). 8Gb part vs likely 16Gb chips: probably slightly low")
 
 
 E_CONST = {
-    # ---- Arithmetic (per op). Horowitz gives add and mul separately; e_per_flop() combines them.
-    "f16_add":  {"unit": "J/op", "raw": 0.4e-12,  **OP_SCALE, "source": HOROWITZ + ", 16b FP add",
-                 "label": "scaled from published", "group": "op"},
-    "f16_mul":  {"unit": "J/op", "raw": 1.1e-12,  **OP_SCALE, "source": HOROWITZ + ", 16b FP mult",
-                 "label": "scaled from published", "group": "op"},
-    "f32_add":  {"unit": "J/op", "raw": 0.9e-12,  **OP_SCALE, "source": HOROWITZ + ", 32b FP add",
-                 "label": "scaled from published", "group": "op"},
-    "f32_mul":  {"unit": "J/op", "raw": 3.7e-12,  **OP_SCALE, "source": HOROWITZ + ", 32b FP mult",
-                 "label": "scaled from published", "group": "op"},
-    "int8_add": {"unit": "J/op", "raw": 0.03e-12, **OP_SCALE, "source": HOROWITZ + ", 8b int add",
-                 "label": "scaled from published", "group": "op"},
-    "int8_mul": {"unit": "J/op", "raw": 0.2e-12,  **OP_SCALE, "source": HOROWITZ + ", 8b int mult",
-                 "label": "scaled from published", "group": "op"},
+    # ---- Arithmetic (per op), 7 nm. Adds and multiplies are separate; e_per_flop() combines them.
+    #      45 nm Horowitz value in each source string for reference.
+    "int8_add":  {"unit": "J/op", "raw": 0.007e-12, **N7_SCALE, "source": JOUPPI + ", + Int 8 (45 nm: 0.03 pJ)",
+                  "label": "published", "group": "op"},
+    "int32_add": {"unit": "J/op", "raw": 0.03e-12,  **N7_SCALE, "source": JOUPPI + ", + Int 32 (45 nm: 0.1 pJ)",
+                  "label": "published", "group": "op"},
+    "bf16_add":  {"unit": "J/op", "raw": 0.11e-12,  **N7_SCALE, "source": JOUPPI + ", + BFloat 16 (no 45 nm value)",
+                  "label": "published", "group": "op"},
+    "f16_add":   {"unit": "J/op", "raw": 0.16e-12,  **N7_SCALE, "source": JOUPPI + ", + IEEE FP 16 (45 nm: 0.4 pJ)",
+                  "label": "published", "group": "op"},
+    "f32_add":   {"unit": "J/op", "raw": 0.38e-12,  **N7_SCALE, "source": JOUPPI + ", + IEEE FP 32 (45 nm: 0.9 pJ)",
+                  "label": "published", "group": "op"},
+    "int8_mul":  {"unit": "J/op", "raw": 0.07e-12,  **N7_SCALE, "source": JOUPPI + ", x Int 8 (45 nm: 0.2 pJ)",
+                  "label": "published", "group": "op"},
+    "int32_mul": {"unit": "J/op", "raw": 1.48e-12,  **N7_SCALE, "source": JOUPPI + ", x Int 32 (45 nm: 3.1 pJ)",
+                  "label": "published", "group": "op"},
+    "bf16_mul":  {"unit": "J/op", "raw": 0.21e-12,  **N7_SCALE, "source": JOUPPI + ", x BFloat 16 (no 45 nm value)",
+                  "label": "published", "group": "op"},
+    "f16_mul":   {"unit": "J/op", "raw": 0.34e-12,  **N7_SCALE, "source": JOUPPI + ", x IEEE FP 16 (45 nm: 1.1 pJ)",
+                  "label": "published", "group": "op"},
+    "f32_mul":   {"unit": "J/op", "raw": 1.31e-12,  **N7_SCALE, "source": JOUPPI + ", x IEEE FP 32 (45 nm: 3.7 pJ)",
+                  "label": "published", "group": "op"},
 
-    # ---- SRAM (per byte). Horowitz gives energy per 64-bit (8-byte) access, so divide by 8.
-    "sram_8KiB":  {"unit": "J/byte", "raw": 10e-12 / 8,  "size_bytes": 8 * KIB,  **SRAM_SCALE,
-                   "source": HOROWITZ + ", 8 KB SRAM, 64b access", "label": "scaled from published",
+    # ---- SRAM (per byte), 7 nm. The table gives pJ per 64-bit (8-byte) access, so divide by 8.
+    #      The 7 nm 1 MB point is a multi-bank SRAM. Horowitz's 45 nm 1 MB value was single-bank
+    #      (Table 2 note), which is why that row's 45/7 ratio (7.1x) is out of line and Google left it
+    #      out of the geomean. Past 1 MB, e_sram_per_byte() extrapolates the flat 32 KB -> 1 MB slope
+    #      (~size^0.14), which likely UNDERSTATES energy for a large banked scratchpad (see its docstring).
+    "sram_8KiB":  {"unit": "J/byte", "raw": 7.5e-12 / 8, "size_bytes": 8 * KIB,  **N7_SCALE,
+                   "source": JOUPPI + ", SRAM 8 KB, 64b access (45 nm: 10 pJ)", "label": "published",
                    "group": "sram"},
-    "sram_32KiB": {"unit": "J/byte", "raw": 20e-12 / 8,  "size_bytes": 32 * KIB, **SRAM_SCALE,
-                   "source": HOROWITZ + ", 32 KB SRAM, 64b access", "label": "scaled from published",
+    "sram_32KiB": {"unit": "J/byte", "raw": 8.5e-12 / 8, "size_bytes": 32 * KIB, **N7_SCALE,
+                   "source": JOUPPI + ", SRAM 32 KB, 64b access (45 nm: 20 pJ)", "label": "published",
                    "group": "sram"},
-    "sram_1MiB":  {"unit": "J/byte", "raw": 100e-12 / 8, "size_bytes": 1 * MIB,  **SRAM_SCALE,
-                   "source": HOROWITZ + ", 1 MB SRAM, 64b access", "label": "scaled from published",
-                   "group": "sram"},
+    "sram_1MiB":  {"unit": "J/byte", "raw": 14e-12 / 8,  "size_bytes": 1 * MIB,  **N7_SCALE,
+                   "source": JOUPPI + ", SRAM 1 MB multi-bank, 64b access (45 nm: 100 pJ, single-bank)",
+                   "label": "published", "group": "sram"},
+
+    # ---- SRAM leakage (W per MB of scratchpad, MB = 10^6 B). 1.15 mW/MB -> 0.575 / 1.15 / 3.45 mW/MB.
+    "p_leak_sram_per_MB": {"unit": "W/MB", "raw": 1.15e-3, **SRAM_LEAK_SCALE,
+                           "source": "TSMC 3nm node measured SRAM leakage (Yumito Aoyagi), scaled to "
+                                     "Intel 4 (Yusung Kim) best/worst case (Base/2, Base, Base*3).",
+                           "label": "scaled from published", "group": "sram_leak"},
+
+    # ---- DRAM background power (W, whole memory), per DRAM type (PLATFORM_DRAM picks it).
+    #      Charged during compute always, and during tool gaps only in awake mode (gap_dram_mode = 0).
+    "p_static_dram_ddr5":  {"unit": "W", "raw": 1.2702, **DDR5_STATIC_SCALE,
+                            "source": ADVANTECH_DDR5 + ". IDD3N 960 mA / IPP 119 mA -> 1.2702 W (nom); "
+                                      "IDD2N 408 / 32 mA -> 0.5064 W (low); nom x 1.15 VR loss (high)",
+                            "label": "scaled from published", "group": "static_dram"},
+    "p_static_dram_gddr6": {"unit": "W", "raw": 2.648, **GDDR6_STATIC_SCALE,
+                            "source": SAMSUNG_GDDR6 + ". IDD3N 477 mA -> 0.662 W/chip, 2.648 W (nom); "
+                                      "IDD2N 327 mA -> 1.84 W (low); nom x 1.15 VR loss (high)",
+                            "label": "scaled from published", "group": "static_dram"},
+
+    # ---- DRAM self-refresh retention (W per GB of DRAM holding KV, GB = 10^9 B). Used only in pasr mode
+    #      (gap_dram_mode = 1, idealised partial-array self-refresh).
+    "p_ret_dram_ddr5":  {"unit": "W/GB", "raw": 33.4e-3, **DRAM_RET_SCALE,
+                         "source": ADVANTECH_DDR5 + ". IDD6E (85-95 C) 410 mA / IPP 68 mA -> 0.5734 W per "
+                                   "16 GiB = 33.4 mW/GB (high); 0.7x nom, 0.5x low assumed",
+                         "label": "scaled from published", "group": "dram_ret"},
+    "p_ret_dram_gddr6": {"unit": "W/GB", "raw": 103e-3, **DRAM_RET_SCALE,
+                         "source": SAMSUNG_GDDR6 + ". IDD6 (0-85 C max) 150 mA -> 0.221 W/chip, 0.88 W per "
+                                   "8 GiB = 103 mW/GB (high); 0.7x nom, 0.5x low assumed",
+                         "label": "scaled from published", "group": "dram_ret"},
 
     # ---- DRAM (per byte). Horowitz: 1.3 to 2.6 nJ per 64-bit access; raw is the midpoint / 8 bytes.
     "e_dram": {"unit": "J/byte", "raw": (1.3e-9 + 2.6e-9) / 2 / 8, **DRAM_SCALE,
@@ -84,12 +144,20 @@ E_CONST = {
 
 
 # Which scale column each group uses in each scenario.
-# e_pessimistic hurts the tier (cheap DRAM, expensive SRAM/ops/SSD, low static), e_optimistic is the reverse.
+# e_pessimistic hurts the tier (cheap DRAM, expensive SRAM/ops/SSD, leaky SRAM, low static and DRAM
+# background power, low DRAM retention), e_optimistic is the reverse.
 SCENARIOS = {
-    "e_nominal":     {"op": "nom",  "sram": "nom",  "dram": "nom",  "ssd": "nom",  "static": "nom"},
-    "e_pessimistic": {"op": "high", "sram": "high", "dram": "low",  "ssd": "high", "static": "low"},
-    "e_optimistic":  {"op": "low",  "sram": "low",  "dram": "high", "ssd": "low",  "static": "high"},
+    "e_nominal":     {"op": "nom",  "sram": "nom",  "dram": "nom",  "ssd": "nom",  "static": "nom",
+                      "sram_leak": "nom",  "static_dram": "nom",  "dram_ret": "nom"},
+    "e_pessimistic": {"op": "high", "sram": "high", "dram": "low",  "ssd": "high", "static": "low",
+                      "sram_leak": "high", "static_dram": "low",  "dram_ret": "low"},
+    "e_optimistic":  {"op": "low",  "sram": "low",  "dram": "high", "ssd": "low",  "static": "high",
+                      "sram_leak": "low",  "static_dram": "high", "dram_ret": "high"},
 }
+
+# DRAM type behind each platform's KV cache: the CPU and iGPU share the host DDR5; the RTX 4060 holds
+# everything in its own GDDR6 (host DRAM assumed out of the inference path).
+PLATFORM_DRAM = {"cpu": "ddr5", "igpu": "ddr5", "4060": "gddr6"}
 
 # Arithmetic type each platform's matmuls run in.
 # CPU: llama.cpp runs Q4_K x Q8_K dot products in int8. GPUs: f16.
@@ -122,9 +190,12 @@ def p_static(platform: str, scenario: str = "e_nominal") -> float:
 
 def e_sram_per_byte(size_bytes: float, scenario: str = "e_nominal") -> float:
     """SRAM energy per byte (J) for an array of size_bytes. Log-log interpolation between
-    the Horowitz points; outside them, extrapolates the nearest segment's slope.
-    Caveat: extrapolating far past 1 MiB treats it as one monolithic array, which is pessimistic.
-    Real large SRAMs are banked."""
+    the SRAM_KEYS points (Jouppi 7 nm); outside them, extrapolates the nearest segment's slope.
+    Caveat: past 1 MiB this extrapolates the 32 KiB -> 1 MiB slope (~size^0.14). That segment runs from an
+    unbanked 32 KB array to a banked 1 MB one, so it is flat. In a large banked array the wiring between
+    the banks and the access port grows roughly with sqrt(size), so this likely understates energy for
+    multi-MB scratchpads (optimistic for M1). Treat values past 1 MiB as estimates; the 'high' scenario
+    column partly covers this, and CACTI/FinCACTI at the target size would give a sourced number."""
     pts = sorted((E_CONST[k]["size_bytes"], energy_const(k, scenario)) for k in SRAM_KEYS)
     xs = [math.log(s) for s, _ in pts]
     ys = [math.log(e) for _, e in pts]
@@ -137,26 +208,26 @@ def e_sram_per_byte(size_bytes: float, scenario: str = "e_nominal") -> float:
 
 ###################################################################################
 #   SIMULATOR CONSTANTS  (model/simulator.py)
-#   None = blank, TODO: fill from benchmarks or literature. The simulator refuses to run a
-#   policy that needs a blank value and names every missing one (or pass it with --set NAME=VALUE).
 #   Values are plain SI numbers (B/s, W, J/op, ...), not the raw/scale dicts above, because they
 #   are not scaled by the energy scenarios. Move a value into E_CONST if it should be.
 ###################################################################################
 # Assumed / literature values, the same for every platform.
+# (SRAM leakage P_leak_per_MB_SRAM is E_CONST["p_leak_sram_per_MB"], scaled by the energy scenario.)
 SIM_GLOBAL = {
-    "BW_SRAM": None,             # B/s, scratchpad bandwidth. TODO: literature
-    "P_leak_per_MB_SRAM": None,  # W per MB (10^6 B) of scratchpad, leakage. TODO: literature
-    "T_codec": None,             # values/s, hardware codec throughput. TODO: literature
-    "E_HW_OVERHEAD": 1.5,       # dimensionless, hardware codec energy overhead (~1.5 to 2). TODO
-    "E_SW_OVERHEAD": None,       # dimensionless, software codec overhead (> E_HW_OVERHEAD). TODO: cannot be
-                                 # fitted from llama-bench (timing only); needs measured power/energy
+    "BW_SRAM": 80e9,             # B/s, scratchpad bandwidth. literature value.
+    "T_codec_tuner": 1.0,        # dimensionless. HW codec throughput T_codec = T_codec_tuner * BW_DRAM / (b_og * r)
+                                 # values/s: at 1.0 the codec keeps pace with DRAM delivering compressed KV.
+                                 # Tune per trace run with --t-codec-tuner (e.g. to see when the codec caps SRAM BW).
+    "E_HW_OVERHEAD": 2.0,        # dimensionless, hardware codec energy overhead. Estimated to be 1.5-2 since 
+                                 # this avoids most of the overhead of software (see Dally)
+    # (E_SW_OVERHEAD is per platform: see E_SW_OVERHEAD_BY_PLATFORM below.)
     # ---- M3 (tool-gap tier controller). e_flash_rd / e_flash_wr default to E_CONST["e_ssd"] (see load_params).
-    "p_ret_DRAM": None,          # W per GB (10^9 B) of DRAM holding KV during a gap (self-refresh, needs
-                                 # partial-array self-refresh). TODO: literature. B1 and P both pay it
-    "BW_flash_rd": None,         # B/s, flash sequential read. TODO: SSD read test
-    "BW_flash_wr": None,         # B/s, flash sequential write. TODO: SSD write test
-    "a_rd": None,                # s, fixed latency per reload. TODO: fit from M-6 slot restore (t = a + B/BW)
-    "a_wr": None,                # s, fixed latency per save. TODO: fit from M-6 slot save
+    # (P_static_DRAM and p_ret_DRAM are per DRAM type in E_CONST, picked by PLATFORM_DRAM.)
+    "gap_dram_mode": 0,          # DRAM state during tool gaps. 0 = awake (default, realistic for our DDR5:
+                                 # whole DRAM pays P_static_DRAM, holding KV costs nothing extra).
+                                 # 1 = pasr (idealised partial-array self-refresh: only the KV pays
+                                 # p_ret_DRAM per GB, no background). Set per run with --gap-dram-mode.
+    # (BW_flash_rd/wr and a_rd/wr are per platform, fitted from the slot save/restore run: see SIM_PLATFORM.)
     "P_flash_active": 0.0,       # W while flash moves data; 0 = folded into e_flash. Assumption
     "DRAM_KV_budget": math.inf,  # bytes of DRAM the KV may use. inf = unbounded (capacity case: set it)
 }
@@ -193,28 +264,71 @@ def fitted_const(platform: str, name: str) -> float | None:
     return _FITTED.get((platform, name))
 
 
+# Software-codec energy overhead (dimensionless), per platform. Covers instruction and on-chip operand
+# supply energy (DRAM and scratchpad traffic are counted separately, so no double counting), spread over
+# the SIMD lanes the codec ops use:  E_SW_OVERHEAD ~ 1 + energy_per_instruction / (lanes * e_op_avg),
+# e_op_avg = (e_bit_op + e_intq_add + e_int2fp + e_f_mul) / 4 with the platform's codec op energies.
+#   cpu : AVX2, 8 f32 lanes, e_op_avg 0.426 pJ; 70 pJ/instr (Horowitz) to 120 pJ/instr (Dally, 4000 x
+#         int32 add) gives 22-36; 32 chosen (toward Dally, closer to our processor).
+#   igpu: 16 lanes, e_op_avg 0.1285 pJ, 70 pJ/instr -> 35.
+#   4060: 32 lanes, e_op_avg 0.1285 pJ, 70 pJ/instr -> 18.
+# Estimated from literature, not fitted (benchmarks have timing only). If PLATFORM_CODEC_FLOAT or the
+# codec op stand-ins change, e_op_avg (and so these values) change too.
+E_SW_OVERHEAD_BY_PLATFORM = {"cpu": 32.0, "igpu": 35.0, "4060": 18.0}
+
+# Flash datasheet sequential bandwidths, used only if platform_constants.csv has no fitted value. The fitted
+# software-path values (llama-server slot save/restore) are much lower, so the fit is what the simulator uses.
+FLASH_DATASHEET = {"BW_flash_rd": 7000e6, "BW_flash_wr": 6900e6}   # B/s
+
+
+def fitted_or(platform: str, name: str, default: float | None) -> float | None:
+    """Fitted value if present (0.0 counts as present), else default."""
+    v = fitted_const(platform, name)
+    return default if v is None else v
+
+
 SIM_PLATFORM = {
     p: {"BW_DRAM": fitted_const(p, "BW_DRAM"),            # B/s, effective DRAM bandwidth (f16 decode fit)
         "compute_rate": fitted_const(p, "compute_rate"),  # FLOP/s, weight matmuls: F_w / compute_rate
         "attn_rate": fitted_const(p, "attn_rate"),        # FLOP/s, attention over the context: F_attn / attn_rate
         "C_eff": fitted_const(p, "C_eff"),                # ops/s, software codec rate (q4_0 decode fit)
-        "P_static_DRAM": None}                            # W, DRAM background power. TODO: not in the benchmarks
+        "E_SW_OVERHEAD": E_SW_OVERHEAD_BY_PLATFORM[p],    # dimensionless, software codec energy overhead
+        # M3 flash save/reload: t = a + B/BW, fitted from the slot save/restore run (platform_fit.py)
+        "a_wr": fitted_const(p, "a_wr"),                  # s, fixed latency per save
+        "a_rd": fitted_const(p, "a_rd"),                  # s, fixed latency per reload
+        "BW_flash_wr": fitted_or(p, "BW_flash_wr", FLASH_DATASHEET["BW_flash_wr"]),   # B/s
+        "BW_flash_rd": fitted_or(p, "BW_flash_rd", FLASH_DATASHEET["BW_flash_rd"])}   # B/s
     for p in ("cpu", "igpu", "4060")
 }
 
-# Energy per codec operation (J/op), from the M2 op counts. e_f_mul and e_f_add are taken from
-# E_CONST (f16_/f32_ mul/add) using PLATFORM_CODEC_FLOAT, so they are not listed here.
+# Float type the codec arithmetic runs in on each platform. Assumption: CPU dequantizes to f32,
+# GPUs to f16.
+PLATFORM_CODEC_FLOAT = {"cpu": "f32", "igpu": "f16", "4060": "f16"}
+
+# Energy per codec operation (J/op), from the M2 op counts. Jouppi Table 2 has no bitwise, compare,
+# convert or divide entries, so each op uses a stand-in: (base op, multiplier), resolved by
+# codec_op_energy() under the energy scenario. "f_add" / "f_mul" mean the platform's codec float type
+# (PLATFORM_CODEC_FLOAT: f32 on the CPU, f16 on the GPUs). e_f_mul and e_f_add are the base ops themselves.
 # intdq = dequantized int size (e.g. int16), intq = quantized int size (e.g. int4).
+E_F_DIV_PER_MUL = 7.5   # divide ~5-10x a multiply (iterative); midpoint. Once per 32-value group, so minor.
 CODEC_OP_ENERGY = {
-    "e_bit_op": None,     # J/op, bitwise op (abs via sign mask, pack/unpack). TODO
-    "e_f_cmp": None,      # J/op, float compare (group max). TODO
-    "e_f_div": None,      # J/op, float divide (once per group). TODO
-    "e_f2int": None,      # J/op, float -> int convert. TODO
-    "e_int2fp": None,     # J/op, int -> float convert. TODO
-    "e_intdq_cmp": None,  # J/op, int compare at dequantized width (clamp). TODO
-    "e_intq_add": None,   # J/op, int add at quantized width (offset). TODO
+    # name           base op     x    why
+    "e_bit_op":    ("int8_add", 1.0),  # bitwise ops cost no more than an 8-bit add (upper bound)
+    "e_intq_add":  ("int8_add", 1.0),  # int4 add costs no more than an 8-bit add (upper bound)
+    "e_intdq_cmp": ("int8_add", 2.0),  # compare = 16-bit subtract, ~2x an 8-bit add
+    "e_f_cmp":     ("f_add",    1.0),  # reuses the float add's align/round datapath (upper bound)
+    "e_f2int":     ("f_add",    1.0),  # same datapath as a float add (upper bound)
+    "e_int2fp":    ("f_add",    1.0),  # same datapath as a float add (upper bound)
+    "e_f_div":     ("f_mul",    E_F_DIV_PER_MUL),  # iterative division, several multiplies
+    "e_f_mul":     ("f_mul",    1.0),
+    "e_f_add":     ("f_add",    1.0),
 }
 
-# Float type the codec arithmetic runs in on each platform. Assumption: CPU dequantizes to f32,
-# GPUs to f16. TODO: confirm against the llama.cpp kernels.
-PLATFORM_CODEC_FLOAT = {"cpu": "f32", "igpu": "f16", "4060": "f16"}
+
+def codec_op_energy(platform: str, scenario: str = "e_nominal") -> dict[str, float]:
+    """J/op for every codec operation on a platform, from the CODEC_OP_ENERGY stand-ins."""
+    ftype = PLATFORM_CODEC_FLOAT[platform]
+    base = {"int8_add": energy_const("int8_add", scenario),
+            "f_add": energy_const(f"{ftype}_add", scenario),
+            "f_mul": energy_const(f"{ftype}_mul", scenario)}
+    return {name: base[op] * k for name, (op, k) in CODEC_OP_ENERGY.items()}

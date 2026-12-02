@@ -44,3 +44,33 @@ igpu,q4_0,tg64,8192,4.243534,4.243534,-0.0,C_eff,2026-10-27_vulkan-igpu_depth_kv
 4060,q4_0,tg64,4096,0.729664,0.649218,-11.025,C_eff,2026-10-27_vulkan-rtx4060_depth_kvq4.csv
 4060,q4_0,pp512,8192,0.156192,0.154281,-1.223,held-out,2026-10-27_vulkan-rtx4060_depth_kvq4.csv
 4060,q4_0,tg64,8192,0.827773,0.827773,-0.0,C_eff,2026-10-27_vulkan-rtx4060_depth_kvq4.csv
+igpu,q4_0,slot_save,1000,0.065947,0.045307,-31.297,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,1000,0.052592,0.045307,-13.851,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,1000,0.043392,0.045307,4.414,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,2000,0.113541,0.078506,-30.856,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,2000,0.073439,0.078506,6.9,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,2000,0.086378,0.078506,-9.113,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,4000,0.233798,0.144904,-38.022,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,4000,0.135392,0.144904,7.026,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,4000,0.142603,0.144904,1.614,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,8000,0.46249,0.2777,-39.955,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,8000,0.275803,0.2777,0.688,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,8000,0.282342,0.2777,-1.644,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,16000,0.817403,0.543292,-33.534,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,16000,0.509868,0.543292,6.555,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_save,16000,0.577611,0.543292,-5.942,a_wr+BW_flash_wr,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,1000,0.01644,0.016162,-1.688,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,1000,0.014706,0.016162,9.904,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,1000,0.014956,0.016162,8.067,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,2000,0.033495,0.032292,-3.591,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,2000,0.030451,0.032292,6.047,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,2000,0.033303,0.032292,-3.035,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,4000,0.06117,0.064552,5.529,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,4000,0.061194,0.064552,5.488,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,4000,0.062103,0.064552,3.944,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,8000,0.131908,0.129071,-2.15,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,8000,0.117566,0.129071,9.786,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,8000,0.120071,0.129071,7.496,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,16000,0.25984,0.25811,-0.666,held-out (rep 1),2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,16000,0.245305,0.25811,5.22,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv
+igpu,q4_0,slot_restore,16000,0.282893,0.25811,-8.76,a_rd+BW_flash_rd,2026-12-01_igpu_slot-saverestore_q4.csv

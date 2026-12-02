@@ -15,8 +15,8 @@ own run_id, so different policies / SP sizes collect side by side in the same tw
 
 Run from the repo root:
     python -m model.simulator traces/raw/<trace>.csv --policy P --sp-mib 16
-    python -m model.simulator traces/raw/<trace>.csv --policy B1 --set P_static_DRAM=0.5
-Blank constants in constants.py (SIM_GLOBAL, SIM_PLATFORM, CODEC_OP_ENERGY) must be filled in or
+    python -m model.simulator traces/raw/<trace>.csv --policy P --sp-mib 16 --gap-dram-mode pasr
+Blank constants in constants.py (SIM_GLOBAL, SIM_PLATFORM) must be filled in or
 passed with --set before a policy that needs them will run.
 
 Conventions (shared by M1, M2, M3):
@@ -43,12 +43,12 @@ try:
     from model.model import (LLAMA_3B, ModelConfig, KVFormat, KV_FORMATS, CODEC_RATIO, DEFAULT_N_UBATCH,
                              MEBI, weight_flops, attn_flops)
     from model.constants import (energy_const, e_per_flop, p_static, e_sram_per_byte, SCENARIOS,
-                                 SIM_GLOBAL, SIM_PLATFORM, CODEC_OP_ENERGY, PLATFORM_CODEC_FLOAT)
+                                 SIM_GLOBAL, SIM_PLATFORM, codec_op_energy, PLATFORM_DRAM)
 except ModuleNotFoundError:   # run as a plain script: model/ is on sys.path, not the repo root
     from model import (LLAMA_3B, ModelConfig, KVFormat, KV_FORMATS, CODEC_RATIO, DEFAULT_N_UBATCH,
                        MEBI, weight_flops, attn_flops)
     from constants import (energy_const, e_per_flop, p_static, e_sram_per_byte, SCENARIOS,
-                           SIM_GLOBAL, SIM_PLATFORM, CODEC_OP_ENERGY, PLATFORM_CODEC_FLOAT)
+                           SIM_GLOBAL, SIM_PLATFORM, codec_op_energy, PLATFORM_DRAM)
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -91,7 +91,7 @@ class SimParams:
     P_static_DRAM: float | None = None
     P_leak_per_MB_SRAM: float | None = None
     # codec
-    T_codec: float | None = None
+    T_codec_tuner: float | None = None      # HW codec: T_codec = T_codec_tuner * BW_DRAM / (b_og * r)
     E_HW_OVERHEAD: float | None = None
     E_SW_OVERHEAD: float | None = None
     e_bit_op: float | None = None
@@ -104,7 +104,8 @@ class SimParams:
     e_intdq_cmp: float | None = None
     e_intq_add: float | None = None
     # M3: tool-gap tier (retention, flash)
-    p_ret_DRAM: float | None = None         # W per GB of DRAM holding KV during a gap (B1 pays it too)
+    p_ret_DRAM: float | None = None         # W per GB of DRAM holding KV during a gap (self-refresh)
+    gap_dram_mode: float | None = None      # 0 = awake (P_static_DRAM in gaps), 1 = pasr (p_ret_DRAM per GB)
     BW_flash_rd: float | None = None        # B/s
     BW_flash_wr: float | None = None        # B/s
     a_rd: float | None = None               # s, fixed latency per flash reload
@@ -126,7 +127,7 @@ PARAM_NAMES = tuple(f.name for f in fields(SimParams))
 def load_params(platform: str, sp_bytes: int = 0, scenario: str = "e_nominal",
                 overrides: dict[str, float] | None = None) -> SimParams:
     """Collect the constants for one platform. Existing energy constants (DRAM/SRAM per byte, per FLOP,
-    static power, f16/f32 mul/add) come from E_CONST under the scenario; the rest from the SIM_* tables.
+    static power, SRAM leakage, codec op energies) come from E_CONST under the scenario; the rest from the SIM_* tables.
     overrides (name -> value) replace anything, e.g. from --set on the command line."""
     if platform not in SIM_PLATFORM:
         raise ValueError(f"Unknown platform '{platform}'. Known: {list(SIM_PLATFORM)}")
@@ -135,14 +136,15 @@ def load_params(platform: str, sp_bytes: int = 0, scenario: str = "e_nominal",
     vals: dict[str, float | None] = {}
     vals.update(SIM_GLOBAL)
     vals.update(SIM_PLATFORM[platform])
-    vals.update(CODEC_OP_ENERGY)
-    ftype = PLATFORM_CODEC_FLOAT[platform]
-    vals["e_f_mul"] = energy_const(f"{ftype}_mul", scenario)
-    vals["e_f_add"] = energy_const(f"{ftype}_add", scenario)
+    vals.update(codec_op_energy(platform, scenario))   # stand-ins, see CODEC_OP_ENERGY in constants.py
     vals["e_per_b_moved_DRAM"] = energy_const("e_dram", scenario)   # TODO: one value for all platforms today
     vals["e_per_b_moved_SRAM"] = e_sram_per_byte(sp_bytes, scenario) if sp_bytes > 0 else None
     vals["e_per_flop"] = e_per_flop(platform, scenario)
     vals["P_static"] = p_static(platform, scenario)
+    vals["P_leak_per_MB_SRAM"] = energy_const("p_leak_sram_per_MB", scenario)   # W per MB (10^6 B)
+    dram = PLATFORM_DRAM[platform]                                              # ddr5 / gddr6
+    vals["P_static_DRAM"] = energy_const(f"p_static_dram_{dram}", scenario)     # W, whole memory
+    vals["p_ret_DRAM"] = energy_const(f"p_ret_dram_{dram}", scenario)           # W per GB (10^9 B)
     vals["e_flash_rd"] = vals["e_flash_wr"] = energy_const("e_ssd", scenario)   # pure assumption; override with --set
     for name, value in (overrides or {}).items():
         if name not in PARAM_NAMES:
@@ -151,7 +153,20 @@ def load_params(platform: str, sp_bytes: int = 0, scenario: str = "e_nominal",
     unknown = set(vals) - set(PARAM_NAMES)
     if unknown:
         raise ValueError(f"constants.py has simulator constants SimParams does not know: {sorted(unknown)}")
+    if vals.get("gap_dram_mode") not in (0, 1):
+        raise ValueError(f"gap_dram_mode must be 0 (awake) or 1 (pasr), got {vals.get('gap_dram_mode')}")
     return SimParams(**vals)
+
+
+def p_ret_eff(prm: SimParams) -> float:
+    """DRAM retention power per GB actually charged in gaps: p_ret_DRAM * gap_dram_mode.
+    0 in awake mode (holding KV costs nothing beyond P_static_DRAM); p_ret_DRAM in pasr mode."""
+    return prm.p_ret_DRAM * prm.gap_dram_mode
+
+
+def gap_background_power(prm: SimParams) -> float:
+    """DRAM background power during a tool gap, paid by every policy: P_static_DRAM in awake mode, 0 in pasr."""
+    return prm.P_static_DRAM * (1 - prm.gap_dram_mode)
 
 
 ###################################################################################
@@ -211,7 +226,8 @@ def required_params(policy: PolicyConfig, uses_codec: bool, holds_kv: bool = Tru
                     uses_m3: bool = False) -> list[str]:
     """Constants this policy actually touches. uses_codec: some step runs with r != 1.
     holds_kv: KV survives tool gaps (any gap policy but drop) -> DRAM retention. uses_m3: TierController."""
-    need = ["BW_DRAM", "e_per_b_moved_DRAM", "compute_rate", "attn_rate", "e_per_flop", "P_static", "P_static_DRAM"]
+    need = ["BW_DRAM", "e_per_b_moved_DRAM", "compute_rate", "attn_rate", "e_per_flop", "P_static", "P_static_DRAM",
+            "gap_dram_mode"]
     if holds_kv:
         need += ["p_ret_DRAM"]
     if uses_m3:
@@ -220,7 +236,7 @@ def required_params(policy: PolicyConfig, uses_codec: bool, holds_kv: bool = Tru
         need += ["BW_SRAM", "e_per_b_moved_SRAM", "P_leak_per_MB_SRAM"]
     if uses_codec:
         need += list(CODEC_OP_KEYS)
-        need += ["E_SW_OVERHEAD", "C_eff"] if policy.sw_codec else ["E_HW_OVERHEAD", "T_codec"]
+        need += ["E_SW_OVERHEAD", "C_eff"] if policy.sw_codec else ["E_HW_OVERHEAD", "T_codec_tuner"]
     return need
 
 
@@ -294,6 +310,13 @@ class M2Chunk:
 
 
 M2_ZERO = M2Chunk(0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+def codec_throughput(T_codec_tuner: float, BW_DRAM: float, b_og: float, r: float) -> float:
+    """Hardware codec throughput T_codec (values/s) = T_codec_tuner * BW_DRAM / (b_og * r).
+    b_og * r is compressed bytes per value (metadata included), so at T_codec_tuner = 1 the codec
+    processes values exactly as fast as DRAM delivers compressed KV."""
+    return T_codec_tuner * BW_DRAM / (b_og * r)
 
 
 def encode_ops_per_value(g: int) -> float:
@@ -418,10 +441,12 @@ def m1_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int
 
 def m2_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int, *,
                  model: ModelConfig, fmt: KVFormat, c: int, fused_kernel: bool, sw_codec: bool,
-                 C_eff: float | None, T_codec: float | None, op_energy: dict[str, float],
-                 E_overhead: float) -> dict:
-    """M2 on its own for one step (no M1: all KV in DRAM)."""
+                 C_eff: float | None, T_codec_tuner: float | None, BW_DRAM: float | None,
+                 op_energy: dict[str, float], E_overhead: float) -> dict:
+    """M2 on its own for one step (no M1: all KV in DRAM).
+    HW codec: T_codec = T_codec_tuner * BW_DRAM / (b_og * r). SW codec: T_codec_tuner, BW_DRAM unused."""
     r = fmt.codec_ratio(model.b_og)
+    T_codec = None if sw_codec else codec_throughput(T_codec_tuner, BW_DRAM, model.b_og, r)
     kv_tok = model.kv_tok_bytes_f16 * r
     reread = 0 if fused_kernel else 1
     R = reuse_point(step, cached_tokens)
@@ -462,7 +487,8 @@ class GapContext:
 class GapOutcome:
     """What gap k did, charged on step k+1. Energies in J, times in s, bytes in B."""
     e_gap_kv: float = 0.0             # KV-dependent gap energy (SRAM leakage if retained, DRAM retention,
-                                      # flash moves). The coordinator adds P_static_DRAM * g on top.
+                                      # flash moves). The coordinator adds the gap background
+                                      # P_static_DRAM * g * (1 - gap_dram_mode) on top.
     kv_bytes_held_dram: float = 0.0   # KV bytes resident in DRAM during the gap
     kv_byte_s: float | None = None    # KV byte-seconds of the gap; None -> kv_bytes_held_dram * g
     drop_kv: bool = False             # next step re-prefills everything (R = 0, S_start = 0)
@@ -500,7 +526,8 @@ def sram_leak_power(params: SimParams, sp_bytes: int) -> float:
 
 class KeepGap(GapPolicy):
     """B1 gap behaviour (and P-M3): KV stays put through the gap. Pinned SRAM keeps leaking; DRAM KV pays
-    retention p_ret_DRAM per GB held (spec: B1 must pay retention too, or the comparison with P is unfair)."""
+    retention p_ret_DRAM per GB held, pasr mode only (spec: B1 must pay retention too, or the comparison
+    with P is unfair). In awake mode the KV costs nothing extra; the coordinator charges P_static_DRAM."""
     name = "keep"
 
     def decide(self, ctx: GapContext):
@@ -508,13 +535,14 @@ class KeepGap(GapPolicy):
 
     def apply(self, decision, ctx: GapContext, g_s: float, next_cached_tokens: int) -> GapOutcome:
         held = ctx.kv_tok_bytes * (ctx.T_end - ctx.S)
-        e = sram_leak_power(ctx.params, ctx.sp_bytes) * g_s + ctx.params.p_ret_DRAM * (held / 1e9) * g_s
+        e = sram_leak_power(ctx.params, ctx.sp_bytes) * g_s + p_ret_eff(ctx.params) * (held / 1e9) * g_s
         return GapOutcome(e_gap_kv=e, kv_bytes_held_dram=held, decision="KEEP")
 
 
 class DropGap(GapPolicy):
     """B0 gap behaviour: all KV discarded at the end of every step; the next step re-prefills everything.
-    Nothing is held, so no KV gap energy (an empty scratchpad is assumed gated)."""
+    Nothing is held, so no KV gap energy (an empty scratchpad is assumed gated). In awake mode the
+    coordinator still charges the gap background P_static_DRAM * g (spec: B0 gap energy)."""
     name = "drop"
 
     def decide(self, ctx: GapContext):
@@ -632,7 +660,7 @@ class TierController(GapPolicy):
 
     @staticmethod
     def _retain_dram(prm: SimParams, B: float, t: float) -> float:
-        return prm.p_ret_DRAM * (B / 1e9) * t
+        return p_ret_eff(prm) * (B / 1e9) * t        # 0 in awake mode (spec: p_ret_DRAM * gap_dram_mode)
 
     @staticmethod
     def _writeback_energy(prm: SimParams, B_sram: float) -> float:
@@ -851,9 +879,11 @@ class TraceSimulator:
         e_mem = m1.energy + W * prm.e_per_b_moved_DRAM
         # 3. M2: codec work on M1's byte counts (skipped when r = 1)
         if sf.r != 1.0:
+            T_codec = None if pol.sw_codec else codec_throughput(prm.T_codec_tuner, prm.BW_DRAM,
+                                                                  self.model.b_og, sf.r)
             m2 = m2_cost_chunk(m1.b_kv_rd_SRAM, m1.b_kv_rd_DRAM, m1.b_kv_wr_SRAM, m1.b_kv_wr_DRAM,
                                r=sf.r, g=sf.fmt.g, b_og=self.model.b_og, sw_codec=pol.sw_codec,
-                               C_eff=prm.C_eff, T_codec=prm.T_codec, op_energy=prm.codec_op_energy(),
+                               C_eff=prm.C_eff, T_codec=T_codec, op_energy=prm.codec_op_energy(),
                                E_overhead=prm.E_SW_OVERHEAD if pol.sw_codec else prm.E_HW_OVERHEAD)
         else:
             m2 = M2_ZERO
@@ -938,7 +968,7 @@ class TraceSimulator:
             if pending is not None:
                 gctx, decision, g_prev = pending
                 outcome = self.gap.apply(decision, gctx, g_prev, int(row.cached_tokens))
-                gap_bg_e = prm.P_static_DRAM * g_prev
+                gap_bg_e = gap_background_power(prm) * g_prev   # awake: whole DRAM; pasr: 0
                 if outcome.s_start is not None:
                     S_start = outcome.s_start
                 if outcome.drop_kv:
@@ -1179,6 +1209,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--sw-codec", action="store_true", help="software codec (default: hardware codec)")
     ap.add_argument("--no-fused", action="store_true", help="no fused kernel: new KV is re-read (llama.cpp)")
     ap.add_argument("--chunk", type=int, default=DEFAULT_N_UBATCH, help="prefill micro-batch size c")
+    ap.add_argument("--gap-dram-mode", choices=("awake", "pasr"), default=None,
+                    help="DRAM state in tool gaps: awake (default: P_static_DRAM for every policy) or pasr "
+                         "(idealised partial-array self-refresh: p_ret_DRAM per GB of KV held). Recorded in run_id")
+    ap.add_argument("--t-codec-tuner", type=float, default=None,
+                    help="HW codec throughput factor: T_codec = tuner * BW_DRAM / (b_og * r) "
+                         "(default: constants.py SIM_GLOBAL, 1.0). Recorded in run_id")
     ap.add_argument("--scenario", default="e_nominal", choices=list(SCENARIOS))
     ap.add_argument("--gap-policy", default=None, help=f"override the gap policy ({', '.join(GAP_POLICIES)})")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
@@ -1203,8 +1239,13 @@ def main(argv: list[str] | None = None) -> None:
         gap = make_gap_policy(policy.gap_policy, alpha=a.m3_alpha, g0=a.m3_g0, margin_frac=a.m3_margin,
                               slack=a.m3_slack, force_d1=None if f1 == "*" else f1.upper(),
                               force_d2=None if f2 == "*" else f2.upper())
+    overrides = _parse_overrides(a.set)
+    if a.gap_dram_mode is not None:
+        overrides["gap_dram_mode"] = 1.0 if a.gap_dram_mode == "pasr" else 0.0
+    if a.t_codec_tuner is not None:
+        overrides["T_codec_tuner"] = a.t_codec_tuner
     try:
-        steps, tasks = simulate(a.trace, policy, scenario=a.scenario, overrides=_parse_overrides(a.set),
+        steps, tasks = simulate(a.trace, policy, scenario=a.scenario, overrides=overrides,
                                 out_dir=a.out_dir, tag=a.tag, gap_policy=gap)
     except (MissingConstantError, ValueError) as e:
         raise SystemExit(f"error: {e}")

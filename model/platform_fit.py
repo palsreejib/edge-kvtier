@@ -18,8 +18,14 @@ What is fitted, per platform (rows filtered to the thread count the depth sweeps
                           (tg runs at every depth), with the simulator's own chunk math: CAL setup
                           (SW codec, no fused kernel, all KV in DRAM), BW_DRAM, compute_rate, attn_rate as above.
                           q8_0 rows (CPU only) are kept as a held-out check.
+    a_wr, BW_flash_wr     From a llama-server slot save/restore run (*_slot-saverestore_*.csv): least squares
+    a_rd, BW_flash_rd     t = a + B/BW on the server-side save_ms / restore_ms against bytes written / read.
+                          Rep 1 at every size is dropped as warm-up (cold first write). A negative intercept is
+                          clamped to 0 and BW refitted through the origin. Measured on one platform, written for
+                          all three (an approximation for the RTX 4060, whose restore would also copy into VRAM).
     E_SW_OVERHEAD  -      NOT fitted: it is an energy factor and the benchmarks hold timing only.
-                          Written as a blank row so the gap is visible. Needs measured power/energy.
+                          Written as a blank row; the value used is the literature estimate in
+                          constants.py (E_SW_OVERHEAD_BY_PLATFORM).
 
 Also writes results/platform_fit_check.csv: every benchmark row with measured vs simulated time,
 so the fit quality (and what the single-BW_DRAM model misses at depth) is visible.
@@ -35,18 +41,23 @@ import pandas as pd
 
 try:
     from model.model import LLAMA_3B, ModelConfig, KV_FORMATS, CODEC_RATIO, DEFAULT_N_UBATCH, weight_flops, attn_flops, fit_decode_time
-    from model.calibration import load_benchmarks, add_sec_per_tok, f16_decode_samples, RAW_DIR, RESULTS_DIR
+    from model.calibration import (load_benchmarks, add_sec_per_tok, f16_decode_samples, RAW_DIR, RESULTS_DIR,
+                                   platform_from_filename)
     from model.simulator import m1_cost_chunk, m2_cost_chunk, base_cost_chunk, combine_time, CODEC_OP_KEYS
     from model.constants import PLATFORM_CONSTANTS_CSV
 except ModuleNotFoundError:   # run as a plain script: model/ is on sys.path, not the repo root
     from model import LLAMA_3B, ModelConfig, KV_FORMATS, CODEC_RATIO, DEFAULT_N_UBATCH, weight_flops, attn_flops, fit_decode_time
-    from calibration import load_benchmarks, add_sec_per_tok, f16_decode_samples, RAW_DIR, RESULTS_DIR
+    from calibration import (load_benchmarks, add_sec_per_tok, f16_decode_samples, RAW_DIR, RESULTS_DIR,
+                             platform_from_filename)
     from simulator import m1_cost_chunk, m2_cost_chunk, base_cost_chunk, combine_time, CODEC_OP_KEYS
     from constants import PLATFORM_CONSTANTS_CSV
 
 
 CHECK_CSV = RESULTS_DIR / "platform_fit_check.csv"
 DEFAULT_PATTERNS = ("*_depth_*.csv", "*_threadsweep.csv")   # the 2026-10-25 t6 run is superseded
+SLOT_PATTERN = "*_slot-saverestore_*.csv"                    # llama-server slot save/restore runs (flash)
+SLOT_DROP_REPS = {1}                                         # warm-up rep (cold first write) left out of the fit
+FLASH_PLATFORMS = ("cpu", "igpu", "4060")                    # flash constants are written for every platform
 C_EFF_FIT_KV = "q4_0"                 # the M2 op counts are for symmetric q4
 C_EFF_RANGE = (1e6, 1e16)             # ops/s search range (log scale)
 ATTN_RATE_MAX_X = 1e3                 # attn_rate search ceiling, as a multiple of compute_rate
@@ -259,7 +270,8 @@ def fit_platform(platform: str, df: pd.DataFrame, model: ModelConfig = LLAMA_3B)
          "n_points": len(q_dec), "fit_mean_abs_err_pct": 100 * c_err if not q_dec.empty else float("nan"),
          "sources": srcs(q_dec) if not q_dec.empty else ""},
         {**base, "name": "E_SW_OVERHEAD", "value": "", "unit": "dimensionless",
-         "method": "not fitted: energy factor; the llama-bench CSVs have timing only. Needs measured power or energy",
+         "method": "not fitted: energy factor; the llama-bench CSVs have timing only. Literature estimate "
+                   "used instead: constants.py E_SW_OVERHEAD_BY_PLATFORM",
          "n_points": 0, "fit_mean_abs_err_pct": float("nan"), "sources": ""},
     ]
 
@@ -284,11 +296,74 @@ def fit_platform(platform: str, df: pd.DataFrame, model: ModelConfig = LLAMA_3B)
     return consts, checks
 
 
-def fit_all(csv_paths: list[str], model: ModelConfig = LLAMA_3B) -> tuple[list[dict], pd.DataFrame]:
-    data = load_benchmarks(csv_paths)
+def _line_fit(xs: list[float], ys: list[float], clamp_intercept: bool = True) -> tuple[float, float, bool]:
+    """Least squares y = a + b*x. If clamp_intercept and a < 0, refit through the origin (a = 0).
+    Returns (a, b, clamped)."""
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+    a = my - b * mx
+    if clamp_intercept and a < 0:
+        return 0.0, sum(x * y for x, y in zip(xs, ys)) / sum(x * x for x in xs), True
+    return a, b, False
+
+
+def fit_flash(path: str) -> tuple[list[dict], list[dict]]:
+    """Flash save/restore constants from a slot save/restore CSV (columns target_tokens, kv_type, rep,
+    n_written, save_ms, n_read, restore_ms). Returns (constant rows for every platform, check rows)."""
+    df = pd.read_csv(path, encoding="utf-8-sig")
+    measured_on = platform_from_filename(path)
+    used = df[~df["rep"].isin(SLOT_DROP_REPS)]
+    name = Path(path).name
+    today = date.today().isoformat()
     consts, checks = [], []
-    for platform, df in data.groupby("platform", sort=False):
-        c, k = fit_platform(platform, df, model)
+    for kind, b_col, t_col, a_name, bw_name in (("save", "n_written", "save_ms", "a_wr", "BW_flash_wr"),
+                                                ("restore", "n_read", "restore_ms", "a_rd", "BW_flash_rd")):
+        xs, ys = used[b_col].astype(float).tolist(), (used[t_col] / 1e3).tolist()
+        a, slope, clamped = _line_fit(xs, ys)
+        bw = 1.0 / slope
+        err = 100 * sum(abs((a + x * slope) / y - 1) for x, y in zip(xs, ys)) / len(xs)
+        base = (f"{kind}: least squares t = a + B/BW on server-side {t_col} vs {b_col}, reps "
+                f"{sorted(set(used['rep']))} (rep {sorted(SLOT_DROP_REPS)} dropped as warm-up)"
+                + ("; negative intercept clamped to 0, BW refitted through the origin" if clamped else "")
+                + f"; measured on {measured_on}")
+        for p in FLASH_PLATFORMS:
+            note = ("" if p == measured_on else
+                    "; applied to 4060 as an approximation (its save and restore would also copy KV out of and into VRAM)" if p == "4060"
+                    else f"; applied to {p} (same SSD and host DRAM path)")
+            common = {"platform": p, "method": base + note, "n_points": len(xs), "fit_mean_abs_err_pct": err,
+                      "sources": name, "llama_build": "", "fitted_on": today}
+            consts.append({**common, "name": a_name, "value": a, "unit": "s"})
+            consts.append({**common, "name": bw_name, "value": bw, "unit": "B/s"})
+        for r in df.itertuples(index=False):
+            meas = getattr(r, t_col) / 1e3
+            sim = a + getattr(r, b_col) * slope
+            checks.append({"platform": measured_on, "kv": r.kv_type, "test": f"slot_{kind}",
+                           "depth": int(r.target_tokens), "measured_s": meas, "simulated_s": sim,
+                           "signed_err_pct": 100 * (sim / meas - 1),
+                           "used_for": f"{a_name}+{bw_name}" if r.rep not in SLOT_DROP_REPS else "held-out (rep 1)",
+                           "source_file": name})
+    return consts, checks
+
+
+def is_slot_csv(path: str) -> bool:
+    return "slot-saverestore" in Path(path).name
+
+
+def fit_all(csv_paths: list[str], model: ModelConfig = LLAMA_3B) -> tuple[list[dict], pd.DataFrame]:
+    """csv_paths may mix llama-bench CSVs and slot save/restore CSVs (recognised by name)."""
+    bench = [p for p in csv_paths if not is_slot_csv(p)]
+    slots = [p for p in csv_paths if is_slot_csv(p)]
+    consts, checks = [], []
+    if bench:
+        for platform, df in load_benchmarks(bench).groupby("platform", sort=False):
+            c, k = fit_platform(platform, df, model)
+            consts += c
+            checks += k
+    if len(slots) > 1:
+        raise ValueError(f"expected at most one slot save/restore CSV, got {[Path(p).name for p in slots]}")
+    for path in slots:
+        c, k = fit_flash(path)
         consts += c
         checks += k
     return consts, pd.DataFrame(checks)
@@ -316,11 +391,15 @@ def order_csvs(paths: list[str]) -> list[str]:
 
 
 def default_csvs() -> list[str]:
-    return order_csvs([str(p) for pat in DEFAULT_PATTERNS for p in RAW_DIR.glob(pat)])
+    """Every depth sweep and threadsweep, plus the newest slot save/restore run (by file name)."""
+    bench = order_csvs([str(p) for pat in DEFAULT_PATTERNS for p in RAW_DIR.glob(pat)])
+    slots = sorted(str(p) for p in RAW_DIR.glob(SLOT_PATTERN))
+    return bench + slots[-1:]
 
 
 if __name__ == "__main__":
-    csv_files = order_csvs(sys.argv[1:]) if sys.argv[1:] else default_csvs()
+    csv_files = (order_csvs([p for p in sys.argv[1:] if not is_slot_csv(p)]) + [p for p in sys.argv[1:] if is_slot_csv(p)]
+                 if sys.argv[1:] else default_csvs())
     print("Input files:", *(Path(f).name for f in csv_files), sep="\n  ")
     consts, checks = fit_all(csv_files)
     write_constants(consts)
