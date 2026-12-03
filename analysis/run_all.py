@@ -15,7 +15,7 @@ Outputs (default results/sim/):
     run_all_summary.csv                    one row per (platform, policy, mode), summed over all tasks,
                                            for the runs made by this invocation.
 
-Shared settings (Dec 2 plan): 64 MiB scratchpad, hardware codec, fused kernel, chunk 512, e_nominal.
+Shared settings: 64 MiB scratchpad, hardware codec, fused kernel, chunk 512, e_nominal.
 The scratchpad size only applies to policies that have one (P, P-M2, P-M3, P-oracle).
 
 Run from the repo root:
