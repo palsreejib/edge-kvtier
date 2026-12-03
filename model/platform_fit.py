@@ -18,6 +18,8 @@ What is fitted, per platform (rows filtered to the thread count the depth sweeps
                           (tg runs at every depth), with the simulator's own chunk math: CAL setup
                           (SW codec, no fused kernel, all KV in DRAM), BW_DRAM, compute_rate, attn_rate as above.
                           q8_0 rows (CPU only) are kept as a held-out check.
+                          If no positive codec time improves the fit (CPU: quantized KV decode is not slower than
+                          the no-codec model), C_eff is written as inf: codec time capped at 0, never negative.
     a_wr, BW_flash_wr     From a llama-server slot save/restore run (*_slot-saverestore_*.csv): least squares
     a_rd, BW_flash_rd     t = a + B/BW on the server-side save_ms / restore_ms against bytes written / read.
                           Rep 1 at every size is dropped as warm-up (cold first write). A negative intercept is
@@ -43,13 +45,15 @@ try:
     from model.model import LLAMA_3B, ModelConfig, KV_FORMATS, CODEC_RATIO, DEFAULT_N_UBATCH, weight_flops, attn_flops, fit_decode_time
     from model.calibration import (load_benchmarks, add_sec_per_tok, f16_decode_samples, RAW_DIR, RESULTS_DIR,
                                    platform_from_filename)
-    from model.simulator import m1_cost_chunk, m2_cost_chunk, base_cost_chunk, combine_time, CODEC_OP_KEYS
+    from model.simulator import (m1_cost_chunk, m2_cost_chunk, base_cost_chunk, combine_time, CODEC_OP_KEYS,
+                                 codec_bypassed)
     from model.constants import PLATFORM_CONSTANTS_CSV
 except ModuleNotFoundError:   # run as a plain script: model/ is on sys.path, not the repo root
     from model import LLAMA_3B, ModelConfig, KV_FORMATS, CODEC_RATIO, DEFAULT_N_UBATCH, weight_flops, attn_flops, fit_decode_time
     from calibration import (load_benchmarks, add_sec_per_tok, f16_decode_samples, RAW_DIR, RESULTS_DIR,
                              platform_from_filename)
-    from simulator import m1_cost_chunk, m2_cost_chunk, base_cost_chunk, combine_time, CODEC_OP_KEYS
+    from simulator import (m1_cost_chunk, m2_cost_chunk, base_cost_chunk, combine_time, CODEC_OP_KEYS,
+                           codec_bypassed)
     from constants import PLATFORM_CONSTANTS_CSV
 
 
@@ -81,7 +85,7 @@ def bench_pass_time(T: int, n: int, kv_type: str, BW_DRAM: float, compute_rate: 
     m1 = m1_cost_chunk(T, 0, n, 0, kv_tok, reread, None, BW_DRAM, None, 0.0)
     t_dram = m1.t_DRAM + model.weights_bytes / BW_DRAM
     t_codec = 0.0
-    if r != 1.0:
+    if not codec_bypassed(r):           # r == 1: codec bypassed (M2 rule)
         m2 = m2_cost_chunk(m1.b_kv_rd_SRAM, m1.b_kv_rd_DRAM, m1.b_kv_wr_SRAM, m1.b_kv_wr_DRAM, r=r, g=fmt.g,
                            b_og=model.b_og, sw_codec=sw_codec, C_eff=C_eff, T_codec=None, op_energy=ZERO_OPS,
                            E_overhead=0.0)
@@ -240,6 +244,9 @@ def fit_platform(platform: str, df: pd.DataFrame, model: ModelConfig = LLAMA_3B)
     compute_rate, attn_rate, attn_ceiling, attn_err = fit_compute_attn(df, BW_DRAM, model)
     C_eff, c_err = (fit_c_eff(q_dec, BW_DRAM, compute_rate, attn_rate, model) if not q_dec.empty
                     else (None, float("nan")))
+    c_capped = C_eff is None and not q_dec.empty
+    if c_capped:                 # best fit wants zero (or negative) codec time: cap at 0 with an infinite rate
+        C_eff = float("inf")
 
     def mae(d):
         e = _rel_errors(d, _sim_rows(d, BW_DRAM, compute_rate, attn_rate, C_eff if C_eff else float("inf"), model))
@@ -264,9 +271,10 @@ def fit_platform(platform: str, df: pd.DataFrame, model: ModelConfig = LLAMA_3B)
         {**base, "name": "C_eff", "value": C_eff if C_eff is not None else "", "unit": "ops/s",
          "method": (f"least squares (relative error) on {C_EFF_FIT_KV} decode, simulator CAL setup "
                     f"(SW codec, no fused kernel), BW_DRAM, compute_rate and attn_rate above"
-                    if C_eff is not None else
-                    f"not fitted: {C_EFF_FIT_KV} decode is not slower than the no-codec model, so no codec time is needed"
-                    if not q_dec.empty else f"not fitted: no {C_EFF_FIT_KV} decode rows"),
+                    if not c_capped and C_eff is not None else
+                    f"capped: {C_EFF_FIT_KV} decode is not slower than the no-codec model (best fit wants zero or "
+                    f"negative codec time), so C_eff = inf and SW codec time is 0"
+                    if c_capped else f"not fitted: no {C_EFF_FIT_KV} decode rows"),
          "n_points": len(q_dec), "fit_mean_abs_err_pct": 100 * c_err if not q_dec.empty else float("nan"),
          "sources": srcs(q_dec) if not q_dec.empty else ""},
         {**base, "name": "E_SW_OVERHEAD", "value": "", "unit": "dimensionless",

@@ -312,6 +312,11 @@ class M2Chunk:
 M2_ZERO = M2Chunk(0.0, 0.0, 0.0, 0.0, 0.0)
 
 
+def codec_bypassed(r: float) -> bool:
+    """M2 rule: KV that is not quantized (r == 1) bypasses the codec, so none of its costs apply."""
+    return abs(r - 1.0) < 1e-12
+
+
 def codec_throughput(T_codec_tuner: float, BW_DRAM: float, b_og: float, r: float) -> float:
     """Hardware codec throughput T_codec (values/s) = T_codec_tuner * BW_DRAM / (b_og * r).
     b_og * r is compressed bytes per value (metadata included), so at T_codec_tuner = 1 the codec
@@ -342,7 +347,10 @@ def m2_cost_chunk(b_kv_rd_SRAM: float, b_kv_rd_DRAM: float, b_kv_wr_SRAM: float,
                   op_energy: dict[str, float], E_overhead: float) -> M2Chunk:
     """Codec work for one chunk, from M1's compressed KV byte counts (pass 0 for SRAM without M1).
     Values = bytes / (b_og * r): r already includes the metadata. Encode on every write, decode on
-    every read. SW time = ops / C_eff; HW time = values / T_codec."""
+    every read. SW time = ops / C_eff; HW time = values / T_codec.
+    Not quantized (r == 1): the data bypasses the codec and every cost is zero (M2 rule)."""
+    if codec_bypassed(r):
+        return M2_ZERO
     to_vals = 1 / (b_og * r)
     val_rd_sram, val_rd_dram = b_kv_rd_SRAM * to_vals, b_kv_rd_DRAM * to_vals
     val_wr_sram, val_wr_dram = b_kv_wr_SRAM * to_vals, b_kv_wr_DRAM * to_vals
@@ -444,15 +452,18 @@ def m2_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int
                  C_eff: float | None, T_codec_tuner: float | None, BW_DRAM: float | None,
                  op_energy: dict[str, float], E_overhead: float) -> dict:
     """M2 on its own for one step (no M1: all KV in DRAM).
-    HW codec: T_codec = T_codec_tuner * BW_DRAM / (b_og * r). SW codec: T_codec_tuner, BW_DRAM unused."""
+    HW codec: T_codec = T_codec_tuner * BW_DRAM / (b_og * r). SW codec: T_codec_tuner, BW_DRAM unused.
+    Not quantized (r == 1): the codec is bypassed and every total is zero (M2 rule)."""
     r = fmt.codec_ratio(model.b_og)
+    tot = dict.fromkeys(("t_de", "t_en", "e_codec", "b_saved_sram", "b_saved_dram"), 0.0)
+    if codec_bypassed(r):
+        return tot
     T_codec = None if sw_codec else codec_throughput(T_codec_tuner, BW_DRAM, model.b_og, r)
     kv_tok = model.kv_tok_bytes_f16 * r
     reread = 0 if fused_kernel else 1
     R = reuse_point(step, cached_tokens)
     P_new = max(1, ctx_tokens - R)
     T = ctx_tokens - P_new
-    tot = dict.fromkeys(("t_de", "t_en", "e_codec", "b_saved_sram", "b_saved_dram"), 0.0)
     for n, _tag in step_chunks(P_new, out_tokens, c):
         ch = m2_cost_chunk(0.0, (T + reread * n) * kv_tok, 0.0, n * kv_tok, r=r, g=fmt.g, b_og=model.b_og,
                            sw_codec=sw_codec, C_eff=C_eff, T_codec=T_codec, op_energy=op_energy,
@@ -860,7 +871,7 @@ class TraceSimulator:
     def validate(self, trace: pd.DataFrame) -> None:
         """Fail early, naming every blank constant the run will need."""
         for platform, rows in trace.groupby("platform", sort=False):
-            uses_codec = any(self.step_format(k).r != 1.0 for k in rows["kv_type"].unique())
+            uses_codec = any(not codec_bypassed(self.step_format(k).r) for k in rows["kv_type"].unique())
             check_params(self.params_for(platform), self.policy, platform, uses_codec,
                          holds_kv=not isinstance(self.gap, DropGap), uses_m3=isinstance(self.gap, TierController))
 
@@ -878,7 +889,7 @@ class TraceSimulator:
         t_dram = m1.t_DRAM + W / prm.BW_DRAM
         e_mem = m1.energy + W * prm.e_per_b_moved_DRAM
         # 3. M2: codec work on M1's byte counts (skipped when r = 1)
-        if sf.r != 1.0:
+        if not codec_bypassed(sf.r):          # r == 1: codec bypassed, no M2 costs (M2 rule)
             T_codec = None if pol.sw_codec else codec_throughput(prm.T_codec_tuner, prm.BW_DRAM,
                                                                   self.model.b_og, sf.r)
             m2 = m2_cost_chunk(m1.b_kv_rd_SRAM, m1.b_kv_rd_DRAM, m1.b_kv_wr_SRAM, m1.b_kv_wr_DRAM,
