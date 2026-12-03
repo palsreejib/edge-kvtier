@@ -210,3 +210,101 @@ def test_implied_power_prefill(scenario):
     t = prefill_time(LLAMA_3B, 512, 0, rate0_tok_s=352.8)
     e = prefill_energy(LLAMA_3B, 512, 0, time_s=t, platform="igpu", scenario=scenario)
     assert 1 < e["total"] / t < 150
+    
+    
+###################################################################################
+#   Simulator tests
+###################################################################################
+from model.simulator import TraceSimulator, load_trace, make_policy, PolicyConfig
+
+TRACE = """task_id,step,platform,backend,kv_type,ctx_tokens,cached_tokens,new_tokens,out_tokens,prefill_ms,decode_ms,tool_name,tool_gap_ms,success
+t01,1,cpu,cpu,q4_0,100,0,100,20,50.0,300.00,search,200.00,0
+t01,2,cpu,cpu,q4_0,200,119,81,30,45.00,350.00,lookup,0.16,0
+t01,3,cpu,cpu,q4_0,250,229,21,20,30.0,300.00,search,208.48,0
+t01,4,cpu,cpu,q4_0,300,249,51,30,35.00,350.00,abort,0,1
+"""
+
+@pytest.fixture
+def tiny_trace(tmp_path):
+    p = tmp_path / "tiny.csv"
+    p.write_text(TRACE)
+    return p
+
+
+def test_B0_prefill_tokens(tiny_trace):
+    trace = load_trace(tiny_trace)
+    policy = make_policy(name = "B0")
+    sim = TraceSimulator(policy, tag="tag")
+    steps, tasks = sim.run(trace)
+    sum_step_tokens = 0
+    for ctx in steps['ctx_tokens']:
+        sum_step_tokens += ctx
+    assert tasks.loc[0,"prefill_tokens"] == sum_step_tokens
+    
+    
+def test_SP_equal_0_and_codec_ratio_equal_1_reproduces_B1(tiny_trace):
+    trace = load_trace(tiny_trace)
+    policy = make_policy(name = "B1")
+    sim = TraceSimulator(policy, tag="tag")
+    stepsB1, tasksB1 = sim.run(trace)
+    policy = make_policy(name = "P-M3", sp_bytes = 0, use_codec = False)
+    sim = TraceSimulator(policy, tag="tag")
+    stepsP3, tasksP3 = sim.run(trace)
+    cols_to_ignore = ['run_id', 'policy']
+    pd.testing.assert_frame_equal(stepsB1.drop(columns=cols_to_ignore, errors='ignore'),
+                                  stepsP3.drop(columns=cols_to_ignore, errors='ignore'),
+                                  atol=1e-4)
+    pd.testing.assert_frame_equal(tasksB1.drop(columns=cols_to_ignore, errors='ignore'),
+                                  tasksP3.drop(columns=cols_to_ignore, errors='ignore'),
+                                  atol=1e-4)
+
+
+def test_M3_force_RETAINandKEEP_equals_P_minus_M3(tiny_trace):
+    trace = load_trace(tiny_trace)
+    policy = make_policy(name = "P", gap_policy = "keep")
+    sim = TraceSimulator(policy, tag="tag")
+    stepsP, tasksP = sim.run(trace)
+    policy = make_policy(name = "P-M3")
+    sim = TraceSimulator(policy, tag="tag")
+    stepsP3, tasksP3 = sim.run(trace)
+    cols_to_ignore = ['run_id', 'policy']
+    pd.testing.assert_frame_equal(stepsP.drop(columns=cols_to_ignore, errors='ignore'),
+                                  stepsP3.drop(columns=cols_to_ignore, errors='ignore'),
+                                  atol=1e-4)
+    pd.testing.assert_frame_equal(tasksP.drop(columns=cols_to_ignore, errors='ignore'),
+                                  tasksP3.drop(columns=cols_to_ignore, errors='ignore'),
+                                  atol=1e-4)
+
+
+def test_M3_force_DROP_equals_B0_token_counts(tiny_trace):
+    trace = load_trace(tiny_trace)
+    policy = make_policy(name = "P", gap_policy = "drop")
+    sim = TraceSimulator(policy, tag="tag")
+    stepsP, tasksP = sim.run(trace)
+    policy = make_policy(name = "B0")
+    sim = TraceSimulator(policy, tag="tag")
+    stepsB0, tasksB0 = sim.run(trace)
+    step_cols_to_ignore = stepsB0.columns[~stepsB0.columns.str.contains("tokens", na=False)].tolist()
+    task_cols_to_ignore = tasksB0.columns[~tasksB0.columns.str.contains("tokens", na=False)].tolist()
+    pd.testing.assert_frame_equal(stepsP.drop(columns=step_cols_to_ignore, errors='ignore'),
+                                  stepsB0.drop(columns=step_cols_to_ignore, errors='ignore'),
+                                  atol=1e-4)
+    pd.testing.assert_frame_equal(tasksP.drop(columns=task_cols_to_ignore, errors='ignore'),
+                                  tasksB0.drop(columns=task_cols_to_ignore, errors='ignore'),
+                                  atol=1e-4)
+
+    
+# if __name__ == "__main__":
+#     from pathlib import Path
+#     import tempfile
+#     with tempfile.TemporaryDirectory() as d:
+#         p = Path(d) / "tiny.csv"
+#         p.write_text(TRACE)
+#         trace = load_trace(p)
+#         sim = TraceSimulator(make_policy(name="B0"), tag="tag")
+#         steps, tasks = sim.run(trace)
+#         print(steps)
+#         print(tasks)
+#         # for label, df in (("STEPS", steps), ("TASKS", tasks)):
+#         #     for col, dtype in df.dtypes.items():
+#         #         print(label, col, dtype)
