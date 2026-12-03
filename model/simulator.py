@@ -193,7 +193,7 @@ class PolicyConfig:
 
 
 def make_policy(name: str, sp_bytes: int = 0, sw_codec: bool = False, fused_kernel: bool = True,
-                chunk: int = DEFAULT_N_UBATCH, gap_policy: str | None = None) -> PolicyConfig:
+                chunk: int = DEFAULT_N_UBATCH, gap_policy: str | None = None, use_codec: bool | None = None) -> PolicyConfig:
     """Build one of the spec's policies. sp_bytes is ignored (forced to 0) for policies without a
     scratchpad. sw_codec / fused_kernel / chunk are global settings shared by every policy, except CAL,
     which is fixed to the calibration setup (B1 + trace codec, SW codec, no fused kernel)."""
@@ -210,12 +210,14 @@ def make_policy(name: str, sp_bytes: int = 0, sw_codec: bool = False, fused_kern
     if name not in table:
         raise ValueError(f"Unknown policy '{name}'. Choose from {POLICY_NAMES}")
     R_mode, has_sp, codec, gap = table[name]
+    if use_codec is not None:
+        codec = use_codec
     if sp_bytes < 0:
         raise ValueError("sp_bytes must be >= 0")
     if not has_sp and sp_bytes > 0:
         warnings.warn(f"{name} has no scratchpad: SP_bytes forced to 0 (got {sp_bytes})")
     if name == "CAL":
-        sw_codec, fused_kernel = True, False
+        sw_codec, fused_kernel, codec = True, False, True
     if chunk < 1:
         raise ValueError("chunk must be >= 1")
     return PolicyConfig(name=name, R_mode=R_mode, sp_bytes=sp_bytes if has_sp else 0, use_codec=codec,
