@@ -317,8 +317,11 @@ def fitted_or(platform: str, name: str, default: float | None) -> float | None:
 SIM_PLATFORM = {
     p: {"BW_DRAM": fitted_const(p, "BW_DRAM"),            # B/s, effective DRAM bandwidth (f16 decode fit)
         "compute_rate": fitted_const(p, "compute_rate"),  # FLOP/s, weight matmuls: F_w / compute_rate
-        "attn_rate": fitted_const(p, "attn_rate"),        # FLOP/s, attention over the context: F_attn / attn_rate
-        "C_eff": fitted_const(p, "C_eff"),                # ops/s, software codec rate (q4_0 decode fit)
+        # FLOP/s, attention over the context: F_attn / attn_rate(n). Prefill rate for passes of > 1 token,
+        # decode rate for 1-token passes (platform_fit.py). Falls back to a pre-split single "attn_rate" row.
+        "attn_rate_prefill": fitted_or(p, "attn_rate_prefill", fitted_const(p, "attn_rate")),
+        "attn_rate_decode": fitted_or(p, "attn_rate_decode", fitted_const(p, "attn_rate")),
+        "C_eff": fitted_const(p, "C_eff"),                # ops/s, software codec rate (CPU: q4_0 prefill; GPUs: q4_0 decode)
         "E_SW_OVERHEAD": E_SW_OVERHEAD_BY_PLATFORM[p],    # dimensionless, software codec energy overhead
         # M3 flash save/reload: t = a + B/BW, fitted from the slot save/restore run (platform_fit.py)
         "a_wr": fitted_const(p, "a_wr"),                  # s, fixed latency per save

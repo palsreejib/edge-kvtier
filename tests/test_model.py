@@ -308,3 +308,72 @@ def test_M3_force_DROP_equals_B0_token_counts(tiny_trace):
 #         # for label, df in (("STEPS", steps), ("TASKS", tasks)):
 #         #     for col, dtype in df.dtypes.items():
 #         #         print(label, col, dtype)
+
+###################################################################################
+#   Two attention rates and the CPU software-codec decode count (spec: Base model, M2, Checks)
+###################################################################################
+from model.simulator import (base_cost_chunk, m2_cost_chunk, per_row_decode_values, load_params,
+                             SW_CODEC_PER_ROW_PLATFORMS)
+from model.model import weight_flops, attn_flops
+
+
+@pytest.mark.parametrize("n,T", [(1, 0), (1, 2048), (512, 0), (512, 8192), (1, 513)])
+def test_equal_attention_rates_reproduce_single_rate(n, T):
+    """Checks: attn_rate_prefill == attn_rate_decode must reproduce the single-rate model exactly."""
+    cr, ar, e = 1e12, 3e11, 1e-12
+    flops, t, en = base_cost_chunk(LLAMA_3B, T, n, cr, ar, ar, e)
+    f_w, f_a = weight_flops(LLAMA_3B, n), attn_flops(LLAMA_3B, n, T)
+    assert t == pytest.approx(f_w / cr + f_a / ar, rel=1e-12)
+    assert flops == pytest.approx(f_w + f_a) and en == pytest.approx((f_w + f_a) * e)
+
+
+def test_attention_rate_picked_by_pass_size():
+    """attn_rate(n) = attn_rate_decode if n == 1 else attn_rate_prefill (one-token prefill chunks included)."""
+    cr, ap, ad = 1e12, 4e11, 2e10
+    _, t1, _ = base_cost_chunk(LLAMA_3B, 1000, 1, cr, ap, ad, 0.0)
+    assert t1 == pytest.approx(weight_flops(LLAMA_3B, 1) / cr + attn_flops(LLAMA_3B, 1, 1000) / ad)
+    _, t2, _ = base_cost_chunk(LLAMA_3B, 1000, 2, cr, ap, ad, 0.0)
+    assert t2 == pytest.approx(weight_flops(LLAMA_3B, 2) / cr + attn_flops(LLAMA_3B, 2, 1000) / ap)
+
+
+def test_constants_load_both_attention_rates():
+    for p in ("cpu", "igpu", "4060"):
+        prm = load_params(p)
+        assert prm.attn_rate_prefill and prm.attn_rate_decode
+
+
+def _m2(platform, sw, n, T, C_eff=1e10):
+    r, g = 0.28125, 32
+    kv_tok = LLAMA_3B.kv_tok_bytes_f16 * r
+    ops = dict.fromkeys(("e_bit_op", "e_f_cmp", "e_f_mul", "e_f_add", "e_f_div", "e_f2int", "e_int2fp",
+                         "e_intdq_cmp", "e_intq_add"), 1e-13)
+    return m2_cost_chunk(0.0, (T + n) * kv_tok, 0.0, n * kv_tok, r=r, g=g, b_og=LLAMA_3B.b_og, sw_codec=sw,
+                         C_eff=C_eff, T_codec=1e11, op_energy=ops, E_overhead=1.0, platform=platform, n=n, T=T,
+                         kv_tok_bytes_f16=LLAMA_3B.kv_tok_bytes_f16)
+
+
+def test_cpu_sw_codec_decodes_per_query_row():
+    """M2: software codec on the CPU decodes vals_per_token * (n*T + n(n+1)/2) values; DRAM bytes unchanged."""
+    assert "cpu" in SW_CODEC_PER_ROW_PLATFORMS
+    vpt = LLAMA_3B.kv_tok_bytes_f16 / LLAMA_3B.b_og
+    n, T, C = 512, 8192, 1e10
+    cpu, gpu = _m2("cpu", True, n, T, C), _m2("igpu", True, n, T, C)
+    assert cpu.t_de == pytest.approx(4 * per_row_decode_values(vpt, n, T) / C)
+    assert gpu.t_de == pytest.approx(4 * vpt * (T + n) / C)                 # once per chunk on GPUs
+    assert cpu.t_en == pytest.approx(gpu.t_en)                              # encoding unchanged
+    assert cpu.b_saved_dram == pytest.approx(gpu.b_saved_dram)              # bytes moved unchanged
+
+
+def test_cpu_per_row_count_matches_normal_count_for_decode_and_hw():
+    """n = 1: per-row count = T + 1 = the normal count with reread; hardware codec never uses per-row."""
+    for T in (0, 100, 8192):
+        assert _m2("cpu", True, 1, T).t_de == pytest.approx(_m2("igpu", True, 1, T).t_de)
+    assert _m2("cpu", False, 512, 8192).t_de == pytest.approx(_m2("igpu", False, 512, 8192).t_de)
+
+
+def test_cpu_sw_codec_needs_n_and_T():
+    with pytest.raises(ValueError):
+        m2_cost_chunk(0.0, 1e6, 0.0, 1e4, r=0.28125, g=32, b_og=2.0, sw_codec=True, C_eff=1e10, T_codec=None,
+                      op_energy=dict.fromkeys(("e_bit_op", "e_f_cmp", "e_f_mul", "e_f_add", "e_f_div", "e_f2int",
+                                               "e_int2fp", "e_intdq_cmp", "e_intq_add"), 0.0),
+                      E_overhead=1.0, platform="cpu")

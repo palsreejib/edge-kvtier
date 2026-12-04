@@ -83,7 +83,8 @@ class SimParams:
     e_per_b_moved_SRAM: float | None = None
     # compute
     compute_rate: float | None = None       # FLOP/s for weight matmuls (F_w)
-    attn_rate: float | None = None          # FLOP/s for attention over the context (F_attn)
+    attn_rate_prefill: float | None = None  # FLOP/s, attention over the context for passes of > 1 token
+    attn_rate_decode: float | None = None   # FLOP/s, attention over the context for 1-token passes
     C_eff: float | None = None
     e_per_flop: float | None = None
     # static / leakage power
@@ -240,7 +241,8 @@ def required_params(policy: PolicyConfig, uses_codec: bool, holds_kv: bool = Tru
                     uses_m3: bool = False) -> list[str]:
     """Constants this policy actually touches. uses_codec: some step runs with r != 1.
     holds_kv: KV survives tool gaps (any gap policy but drop) -> DRAM retention. uses_m3: TierController."""
-    need = ["BW_DRAM", "e_per_b_moved_DRAM", "compute_rate", "attn_rate", "e_per_flop", "P_static",
+    need = ["BW_DRAM", "e_per_b_moved_DRAM", "compute_rate", "attn_rate_prefill", "attn_rate_decode",
+            "e_per_flop", "P_static",
             "P_active_static_DRAM", "P_precharge_static_DRAM", "gap_dram_mode"]
     if holds_kv:
         need += ["p_ret_DRAM"]
@@ -356,12 +358,28 @@ def codec_energy_per_value(g: int, op: dict[str, float]) -> tuple[float, float]:
     return e_enc, e_dec
 
 
+# Platforms whose software codec (llama.cpp) decodes the cached KV again for every query row of a pass,
+# so values decoded per chunk = values_per_token * sum(L) instead of values read (M2 spec, Assumptions).
+SW_CODEC_PER_ROW_PLATFORMS = frozenset({"cpu"})
+
+
+def per_row_decode_values(vals_per_token: float, n: int, T: int) -> float:
+    """Values the software codec decodes when every query row re-decodes the cache it attends to:
+    vals_per_token * (n*T + n(n+1)/2), the same sum(L) as F_attn. n = 1 gives (T + 1) * vals_per_token."""
+    return vals_per_token * (n * T + n * (n + 1) / 2)
+
+
 def m2_cost_chunk(b_kv_rd_SRAM: float, b_kv_rd_DRAM: float, b_kv_wr_SRAM: float, b_kv_wr_DRAM: float, *,
                   r: float, g: int, b_og: float, sw_codec: bool, C_eff: float | None, T_codec: float | None,
-                  op_energy: dict[str, float], E_overhead: float) -> M2Chunk:
+                  op_energy: dict[str, float], E_overhead: float, platform: str | None = None,
+                  n: int | None = None, T: int | None = None,
+                  kv_tok_bytes_f16: float | None = None) -> M2Chunk:
     """Codec work for one chunk, from M1's compressed KV byte counts (pass 0 for SRAM without M1).
     Values = bytes / (b_og * r): r already includes the metadata. Encode on every write, decode on
     every read. SW time = ops / C_eff; HW time = values / T_codec.
+    Software codec on a platform in SW_CODEC_PER_ROW_PLATFORMS (the CPU): the cache is decoded again for
+    every query row, so val_de = (kv_tok_bytes_f16 / b_og) * (n*T + n(n+1)/2); needs platform, n, T (tokens
+    cached before the chunk) and kv_tok_bytes_f16. DRAM bytes are unchanged (re-reads hit the CPU caches).
     Not quantized (r == 1): the data bypasses the codec and every cost is zero (M2 rule)."""
     if codec_bypassed(r):
         return M2_ZERO
@@ -370,6 +388,10 @@ def m2_cost_chunk(b_kv_rd_SRAM: float, b_kv_rd_DRAM: float, b_kv_wr_SRAM: float,
     val_wr_sram, val_wr_dram = b_kv_wr_SRAM * to_vals, b_kv_wr_DRAM * to_vals
     val_en = val_wr_sram + val_wr_dram
     val_de = val_rd_sram + val_rd_dram
+    if sw_codec and platform in SW_CODEC_PER_ROW_PLATFORMS:
+        if n is None or T is None or kv_tok_bytes_f16 is None:
+            raise ValueError(f"software codec on '{platform}' needs n, T and kv_tok_bytes_f16 (per-row decode count)")
+        val_de = per_row_decode_values(kv_tok_bytes_f16 / b_og, n, T)
 
     if sw_codec:
         t_de = decode_ops_per_value() * val_de / C_eff
@@ -389,14 +411,21 @@ def m2_cost_chunk(b_kv_rd_SRAM: float, b_kv_rd_DRAM: float, b_kv_wr_SRAM: float,
 ###################################################################################
 #   BASE MODEL (per chunk)
 ###################################################################################
-def base_cost_chunk(model: ModelConfig, T: int, n: int, compute_rate: float, attn_rate: float,
-                    e_flop: float) -> tuple[float, float, float]:
+def attn_rate_for(n: int, attn_rate_prefill: float, attn_rate_decode: float) -> float:
+    """attn_rate(n) = attn_rate_decode if n == 1 else attn_rate_prefill. Any one-token pass uses the decode
+    rate, one-token prefill chunks included (same work as a decode pass); its time keeps the chunk's tag."""
+    return attn_rate_decode if n == 1 else attn_rate_prefill
+
+
+def base_cost_chunk(model: ModelConfig, T: int, n: int, compute_rate: float, attn_rate_prefill: float,
+                    attn_rate_decode: float, e_flop: float) -> tuple[float, float, float]:
     """(FLOPs, t_compute, e_compute) for n new tokens on top of T cached.
     F_w = 2*P*n;  F_attn = n_layers*n_h*4*d_head * sum(L for L = T+1 .. T+n)
-    t_compute = F_w / compute_rate + F_attn / attn_rate;  e_compute = (F_w + F_attn) * e_per_flop.
-    attn_rate = compute_rate reproduces the single-rate model."""
+    t_compute = F_w / compute_rate + F_attn / attn_rate(n);  e_compute = (F_w + F_attn) * e_per_flop.
+    attn_rate_prefill == attn_rate_decode reproduces the single-rate model (Checks)."""
     f_w, f_attn = weight_flops(model, n), attn_flops(model, n, T)
-    return f_w + f_attn, f_w / compute_rate + f_attn / attn_rate, (f_w + f_attn) * e_flop
+    t = f_w / compute_rate + f_attn / attn_rate_for(n, attn_rate_prefill, attn_rate_decode)
+    return f_w + f_attn, t, (f_w + f_attn) * e_flop
 
 
 def combine_time(t_compute: float, t_dram: float, t_sram: float, t_codec: float, sw_codec: bool) -> float:
@@ -464,7 +493,7 @@ def m1_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int
 def m2_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int, *,
                  model: ModelConfig, fmt: KVFormat, c: int, fused_kernel: bool, sw_codec: bool,
                  C_eff: float | None, T_codec_tuner: float | None, BW_DRAM: float | None,
-                 op_energy: dict[str, float], E_overhead: float) -> dict:
+                 op_energy: dict[str, float], E_overhead: float, platform: str | None = None) -> dict:
     """M2 on its own for one step (no M1: all KV in DRAM).
     HW codec: T_codec = T_codec_tuner * BW_DRAM / (b_og * r). SW codec: T_codec_tuner, BW_DRAM unused.
     Not quantized (r == 1): the codec is bypassed and every total is zero (M2 rule)."""
@@ -481,7 +510,8 @@ def m2_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int
     for n, _tag in step_chunks(P_new, out_tokens, c):
         ch = m2_cost_chunk(0.0, (T + reread * n) * kv_tok, 0.0, n * kv_tok, r=r, g=fmt.g, b_og=model.b_og,
                            sw_codec=sw_codec, C_eff=C_eff, T_codec=T_codec, op_energy=op_energy,
-                           E_overhead=E_overhead)
+                           E_overhead=E_overhead, platform=platform, n=n, T=T,
+                           kv_tok_bytes_f16=model.kv_tok_bytes_f16)
         for k in tot:
             tot[k] += getattr(ch, k)
         T += n
@@ -918,7 +948,7 @@ class TraceSimulator:
 
     # ---- one forward pass ------------------------------------------------------------
     def _chunk(self, T: int, S: int, n: int, sf: _StepFormat, prm: SimParams,
-               acc: dict[str, float]) -> tuple[int, int]:
+               acc: dict[str, float], platform: str | None = None) -> tuple[int, int]:
         pol, W = self.policy, self.model.weights_bytes
         if self.check:
             assert S == min(T, sf.M), f"S invariant broken: S={S}, T={T}, M={sf.M}"
@@ -936,11 +966,13 @@ class TraceSimulator:
             m2 = m2_cost_chunk(m1.b_kv_rd_SRAM, m1.b_kv_rd_DRAM, m1.b_kv_wr_SRAM, m1.b_kv_wr_DRAM,
                                r=sf.r, g=sf.fmt.g, b_og=self.model.b_og, sw_codec=pol.sw_codec,
                                C_eff=prm.C_eff, T_codec=T_codec, op_energy=prm.codec_op_energy(),
-                               E_overhead=prm.E_SW_OVERHEAD if pol.sw_codec else prm.E_HW_OVERHEAD)
+                               E_overhead=prm.E_SW_OVERHEAD if pol.sw_codec else prm.E_HW_OVERHEAD,
+                               platform=platform, n=n, T=T, kv_tok_bytes_f16=self.model.kv_tok_bytes_f16)
         else:
             m2 = M2_ZERO
         # 4. base model
-        flops, t_comp, e_comp = base_cost_chunk(self.model, T, n, prm.compute_rate, prm.attn_rate, prm.e_per_flop)
+        flops, t_comp, e_comp = base_cost_chunk(self.model, T, n, prm.compute_rate, prm.attn_rate_prefill,
+                                                prm.attn_rate_decode, prm.e_per_flop)
         # 5. combine
         t_codec = m2.t_de + m2.t_en
         t = combine_time(t_comp, t_dram, m1.t_SRAM, t_codec, pol.sw_codec)
@@ -970,11 +1002,12 @@ class TraceSimulator:
         T += n
         return T, min(T, sf.M)
 
-    def cold_prefill_cost(self, n_tokens: int, sf: _StepFormat, prm: SimParams) -> tuple[float, float]:
+    def cold_prefill_cost(self, n_tokens: int, sf: _StepFormat, prm: SimParams,
+                          platform: str | None = None) -> tuple[float, float]:
         """(seconds, joules) to prefill n_tokens from an empty cache. For M3's DROP estimate; no side effects."""
         acc, T, S = _zero_acc(), 0, 0
         for n, _tag in step_chunks(max(1, n_tokens), 1, self.policy.chunk):
-            T, S = self._chunk(T, S, n, sf, prm, acc)
+            T, S = self._chunk(T, S, n, sf, prm, acc, platform)
         return acc["t"], acc["e"]
 
     def _refill(self, T: int, S: int, sf: _StepFormat, prm: SimParams) -> tuple[int, dict[str, float]]:
@@ -1042,7 +1075,7 @@ class TraceSimulator:
             S, refill = self._refill(T, S, sf, prm)
             acc = {"prefill": _zero_acc(), "decode": _zero_acc()}
             for n, tag in step_chunks(P_new, out_toks, pol.chunk):
-                T, S = self._chunk(T, S, n, sf, prm, acc[tag])
+                T, S = self._chunk(T, S, n, sf, prm, acc[tag], row.platform)
             S_start = S
             T_end = T
             prev_T_end = ctx + out_toks - 1
@@ -1057,7 +1090,8 @@ class TraceSimulator:
                                   tool_gap_ms=float(row.tool_gap_ms), T_end=T_end, S=S, M=sf.M,
                                   kv_tok_bytes=sf.kv_tok_bytes, sp_bytes=pol.sp_bytes, platform=row.platform,
                                   params=prm,
-                                  cold_prefill_cost=lambda n, _sf=sf, _p=prm: self.cold_prefill_cost(n, _sf, _p))
+                                  cold_prefill_cost=lambda n, _sf=sf, _p=prm, _pl=row.platform:
+                                      self.cold_prefill_cost(n, _sf, _p, _pl))
                 pending = (gctx, self.gap.decide(gctx), g_s)
 
             out.append(self._step_row(task_id, row, sf, R, P_new, out_toks, S_first, S, T_end, acc, refill,

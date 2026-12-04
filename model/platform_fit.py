@@ -2,24 +2,31 @@
 constants.py reads that CSV to fill SIM_PLATFORM.
 
 Run from the repo root with either:
-    python -m model.platform_fit                 # default: every *_depth_* and *_threadsweep CSV
+    python -m model.platform_fit                 # default: every *_depth_*, *_threadsweep, *_prefill-depth_*,
+                                                 # *_decode-depth_* CSV, plus the newest slot save/restore run
     python -m model.platform_fit <csv> [<csv> ...]
 
-What is fitted, per platform (rows filtered to the thread count the depth sweeps used):
-    BW_DRAM       B/s     Effective weight bandwidth W / intercept of the f16 decode line
-                          (fit_decode_time, the same fit calibration.py uses).
-    compute_rate  FLOP/s  Weight-matmul rate. Pinned by f16 pp<n> at depth 0 (compute-bound):
-                          F_w / compute_rate + F_attn / attn_rate = measured seconds.
-    attn_rate     FLOP/s  Attention rate (t_compute = F_w / compute_rate + F_attn / attn_rate). One rate for
-                          prefill and decode, fitted jointly with compute_rate: least squares on the relative
-                          error of every f16 row (pp and tg at every depth), BW_DRAM fixed. If attention time
-                          is never visible (hidden behind DRAM), it is set to the search ceiling and flagged.
-    C_eff         ops/s   Software-codec rate. Least squares on the relative error of q4_0 decode
-                          (tg runs at every depth), with the simulator's own chunk math: CAL setup
-                          (SW codec, no fused kernel, all KV in DRAM), BW_DRAM, compute_rate, attn_rate as above.
-                          q8_0 rows (CPU only) are kept as a held-out check.
-                          If no positive codec time improves the fit (CPU: quantized KV decode is not slower than
-                          the no-codec model), C_eff is written as inf: codec time capped at 0, never negative.
+What is fitted, per platform (rows filtered to the thread count the depth sweeps used), in this order
+(Project Tracker, "Fitting compute rates for platform fit"):
+    BW_DRAM            B/s     1. Effective weight bandwidth W / intercept of the f16 decode line
+                                  (fit_decode_time, the same fit calibration.py uses).
+    compute_rate       FLOP/s  2. Weight-matmul rate, fitted jointly with attn_rate_prefill: pinned so f16 pp<n>
+                                  at depth 0 is exact, F_w / compute_rate + F_attn / attn_rate_prefill = measured.
+    attn_rate_prefill  FLOP/s  2. Attention rate for passes of > 1 token: least squares (relative error) on f16
+                                  pp rows at depth > 0, BW_DRAM fixed.
+    attn_rate_decode   FLOP/s  3. Attention rate for 1-token passes. CPU (SEPARATE_DECODE_ATTN_PLATFORMS): least
+                                  squares on f16 tg rows at all depths, BW_DRAM and compute_rate fixed.
+                                  iGPU and RTX 4060: attn_rate_decode = attn_rate_prefill.
+                                  Either attention rate is set to the search ceiling and flagged if attention time
+                                  is never visible in that phase (hidden behind DRAM) or there are no rows for it.
+    C_eff              ops/s   4. Software-codec rate: least squares (relative error), all rates above fixed, with
+                                  the simulator's own chunk math in the CAL setup (SW codec, no fused kernel, all KV
+                                  in DRAM). CPU: q4_0 pp rows at depth > 0 with the per-query-row decode count
+                                  (simulator.SW_CODEC_PER_ROW_PLATFORMS); q4_0 decode rows are a held-out check.
+                                  iGPU and RTX 4060: q4_0 decode rows at all depths with the once-per-chunk count;
+                                  q4_0 pp rows are a held-out check. q8_0 rows (CPU only) are held out too.
+                                  If no positive codec time improves the fit, C_eff is written as inf (codec time 0)
+                                  and flagged.
     a_wr, BW_flash_wr     From a llama-server slot save/restore run (*_slot-saverestore_*.csv): least squares
     a_rd, BW_flash_rd     t = a + B/BW on the server-side save_ms / restore_ms against bytes written / read.
                           Rep 1 at every size is dropped as warm-up (cold first write). A negative intercept is
@@ -46,25 +53,32 @@ try:
     from model.calibration import (load_benchmarks, add_sec_per_tok, f16_decode_samples, RAW_DIR, RESULTS_DIR,
                                    platform_from_filename)
     from model.simulator import (m1_cost_chunk, m2_cost_chunk, base_cost_chunk, combine_time, CODEC_OP_KEYS,
-                                 codec_bypassed)
+                                 codec_bypassed, SW_CODEC_PER_ROW_PLATFORMS)
     from model.constants import PLATFORM_CONSTANTS_CSV
 except ModuleNotFoundError:   # run as a plain script: model/ is on sys.path, not the repo root
     from model import LLAMA_3B, ModelConfig, KV_FORMATS, CODEC_RATIO, DEFAULT_N_UBATCH, weight_flops, attn_flops, fit_decode_time
     from calibration import (load_benchmarks, add_sec_per_tok, f16_decode_samples, RAW_DIR, RESULTS_DIR,
                              platform_from_filename)
     from simulator import (m1_cost_chunk, m2_cost_chunk, base_cost_chunk, combine_time, CODEC_OP_KEYS,
-                           codec_bypassed)
+                           codec_bypassed, SW_CODEC_PER_ROW_PLATFORMS)
     from constants import PLATFORM_CONSTANTS_CSV
 
 
 CHECK_CSV = RESULTS_DIR / "platform_fit_check.csv"
-DEFAULT_PATTERNS = ("*_depth_*.csv", "*_threadsweep.csv")   # the 2026-10-25 t6 run is superseded
+# The 2026-10-25 t6 run is superseded. prefill-depth / decode-depth are the 2026-12-03 CPU reruns; they sort
+# after the October files, so their rows replace October rows with the same settings in the dedupe.
+DEFAULT_PATTERNS = ("*_depth_*.csv", "*_threadsweep.csv", "*_prefill-depth_*.csv", "*_decode-depth_*.csv")
 SLOT_PATTERN = "*_slot-saverestore_*.csv"                    # llama-server slot save/restore runs (flash)
 SLOT_DROP_REPS = {1}                                         # warm-up rep (cold first write) left out of the fit
 FLASH_PLATFORMS = ("cpu", "igpu", "4060")                    # flash constants are written for every platform
 C_EFF_FIT_KV = "q4_0"                 # the M2 op counts are for symmetric q4
 C_EFF_RANGE = (1e6, 1e16)             # ops/s search range (log scale)
-ATTN_RATE_MAX_X = 1e3                 # attn_rate search ceiling, as a multiple of compute_rate
+ATTN_RATE_MAX_X = 1e3                 # attention-rate search ceiling, as a multiple of compute_rate
+ATTN_DECODE_MIN = 1e8                 # FLOP/s, attn_rate_decode search floor
+# Platforms that get their own fitted attn_rate_decode (Project Tracker). Everywhere else
+# attn_rate_decode = attn_rate_prefill: on the GPUs one rate already fits prefill and decode, and a separate decode
+# fit would absorb KV-bandwidth slowdown that the single-BW_DRAM model cannot express (and that q4 KV removes).
+SEPARATE_DECODE_ATTN_PLATFORMS = frozenset({"cpu"})
 ZERO_OPS = dict.fromkeys(CODEC_OP_KEYS, 0.0)   # codec energy is irrelevant for time
 CSV_FIELDS = ["platform", "name", "value", "unit", "method", "n_points", "fit_mean_abs_err_pct",
               "sources", "llama_build", "fitted_on"]
@@ -73,11 +87,12 @@ CSV_FIELDS = ["platform", "name", "value", "unit", "method", "n_points", "fit_me
 ###################################################################################
 #   SIMULATED BENCHMARK TIME (same chunk math as simulator.TraceSimulator._chunk)
 ###################################################################################
-def bench_pass_time(T: int, n: int, kv_type: str, BW_DRAM: float, compute_rate: float, attn_rate: float,
-                    C_eff: float | None, model: ModelConfig = LLAMA_3B, sw_codec: bool = True,
-                    fused_kernel: bool = False) -> float:
+def bench_pass_time(T: int, n: int, kv_type: str, BW_DRAM: float, compute_rate: float, attn_rate_prefill: float,
+                    attn_rate_decode: float, C_eff: float | None, model: ModelConfig = LLAMA_3B,
+                    sw_codec: bool = True, fused_kernel: bool = False, platform: str | None = None) -> float:
     """Seconds for one forward pass of n tokens on T cached, with no scratchpad (all KV in DRAM).
-    Defaults are the calibration setup: llama.cpp is a software codec with no fused kernel."""
+    Defaults are the calibration setup: llama.cpp is a software codec with no fused kernel. platform picks
+    the software codec's decode count (per query row on the CPU, see simulator.SW_CODEC_PER_ROW_PLATFORMS)."""
     fmt = KV_FORMATS[kv_type]
     r = CODEC_RATIO[kv_type]
     kv_tok = model.kv_tok_bytes_f16 * r
@@ -88,32 +103,37 @@ def bench_pass_time(T: int, n: int, kv_type: str, BW_DRAM: float, compute_rate: 
     if not codec_bypassed(r):           # r == 1: codec bypassed (M2 rule)
         m2 = m2_cost_chunk(m1.b_kv_rd_SRAM, m1.b_kv_rd_DRAM, m1.b_kv_wr_SRAM, m1.b_kv_wr_DRAM, r=r, g=fmt.g,
                            b_og=model.b_og, sw_codec=sw_codec, C_eff=C_eff, T_codec=None, op_energy=ZERO_OPS,
-                           E_overhead=0.0)
+                           E_overhead=0.0, platform=platform, n=n, T=T, kv_tok_bytes_f16=model.kv_tok_bytes_f16)
         t_codec = m2.t_de + m2.t_en
-    _, t_comp, _ = base_cost_chunk(model, T, n, compute_rate, attn_rate, 0.0)
+    _, t_comp, _ = base_cost_chunk(model, T, n, compute_rate, attn_rate_prefill, attn_rate_decode, 0.0)
     return combine_time(t_comp, t_dram, 0.0, t_codec, sw_codec)
 
 
 def bench_run_time(n_prompt: int, n_gen: int, n_depth: int, kv_type: str, BW_DRAM: float, compute_rate: float,
-                   attn_rate: float, C_eff: float | None, n_ubatch: int = DEFAULT_N_UBATCH,
-                   model: ModelConfig = LLAMA_3B) -> float:
+                   attn_rate_prefill: float, attn_rate_decode: float, C_eff: float | None,
+                   n_ubatch: int = DEFAULT_N_UBATCH, model: ModelConfig = LLAMA_3B,
+                   platform: str | None = None) -> float:
     """Simulated seconds for one llama-bench test: the depth fill is untimed, then pp<n_prompt> runs in
     ubatch chunks and tg<n_gen> runs one pass per generated token."""
     t, T = 0.0, n_depth
     for i in range(math.ceil(n_prompt / n_ubatch)):
         n = min(n_ubatch, n_prompt - i * n_ubatch)
-        t += bench_pass_time(T, n, kv_type, BW_DRAM, compute_rate, attn_rate, C_eff, model)
+        t += bench_pass_time(T, n, kv_type, BW_DRAM, compute_rate, attn_rate_prefill, attn_rate_decode, C_eff,
+                             model, platform=platform)
         T += n
     for _ in range(n_gen):
-        t += bench_pass_time(T, 1, kv_type, BW_DRAM, compute_rate, attn_rate, C_eff, model)
+        t += bench_pass_time(T, 1, kv_type, BW_DRAM, compute_rate, attn_rate_prefill, attn_rate_decode, C_eff,
+                             model, platform=platform)
         T += 1
     return t
 
 
-def _sim_rows(df: pd.DataFrame, BW_DRAM: float, compute_rate: float, attn_rate: float, C_eff: float | None,
-              model: ModelConfig = LLAMA_3B) -> list[float]:
+def _sim_rows(df: pd.DataFrame, BW_DRAM: float, compute_rate: float, attn_rate_prefill: float,
+              attn_rate_decode: float, C_eff: float | None, model: ModelConfig = LLAMA_3B,
+              platform: str | None = None) -> list[float]:
     return [bench_run_time(int(r.n_prompt), int(r.n_gen), int(r.n_depth), r.type_k, BW_DRAM, compute_rate,
-                           attn_rate, C_eff, int(r.n_ubatch), model) for r in df.itertuples(index=False)]
+                           attn_rate_prefill, attn_rate_decode, C_eff, int(r.n_ubatch), model, platform)
+            for r in df.itertuples(index=False)]
 
 
 def _sq_cost(df: pd.DataFrame, sim: list[float]) -> float:
@@ -146,8 +166,19 @@ def _rel_errors(df: pd.DataFrame, sim: list[float]) -> list[float]:
     return [s / m - 1 for s, m in zip(sim, meas)]
 
 
+def _mean_abs_err(df: pd.DataFrame, sim: list[float]) -> float:
+    e = _rel_errors(df, sim)
+    return sum(map(abs, e)) / len(e) if e else float("nan")
+
+
 ###################################################################################
-#   FITS
+#   FITS (Project Tracker, "Fitting compute rates for platform fit")
+#     1. BW_DRAM                                   f16 decode line
+#     2. compute_rate + attn_rate_prefill (joint)  compute_rate pins f16 pp512 at depth 0;
+#                                                  attn_rate_prefill: least squares on f16 pp at depth > 0
+#     3. attn_rate_decode                          least squares on f16 tg at all depths (BW_DRAM, compute_rate fixed)
+#     4. C_eff                                     CPU: q4_0 pp at depth > 0 with the per-row decode count;
+#                                                  GPUs: q4_0 tg at all depths with the once-per-chunk count
 ###################################################################################
 def _usable_rows(df: pd.DataFrame) -> pd.DataFrame:
     """Same K and V format, known format, and the thread count the depth sweeps used (CPU threadsweep
@@ -159,9 +190,17 @@ def _usable_rows(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _is_pp(df: pd.DataFrame) -> pd.Series:
+    return (df["n_prompt"] > 0) & (df["n_gen"] == 0)
+
+
+def _is_tg(df: pd.DataFrame) -> pd.Series:
+    return (df["n_prompt"] == 0) & (df["n_gen"] > 0)
+
+
 def fit_bw_dram(df: pd.DataFrame, model: ModelConfig = LLAMA_3B) -> tuple[float, float]:
     """(BW_w_eff, BW_kv) from the f16 decode line fit. BW_DRAM = BW_w_eff."""
-    dec = add_sec_per_tok(df[(df["n_prompt"] == 0) & (df["n_gen"] > 0)])
+    dec = add_sec_per_tok(df[_is_tg(df)])
     samples = f16_decode_samples(dec)
     if len(samples) < 2:
         raise ValueError("need f16 decode rows at 2 or more depths to fit BW_DRAM")
@@ -170,130 +209,182 @@ def fit_bw_dram(df: pd.DataFrame, model: ModelConfig = LLAMA_3B) -> tuple[float,
 
 
 def _pp0_rows(df: pd.DataFrame) -> pd.DataFrame:
-    return df[(df["n_prompt"] > 0) & (df["n_gen"] == 0) & (df["n_depth"] == 0) & (df["type_k"] == "f16")]
+    return df[_is_pp(df) & (df["n_depth"] == 0) & (df["type_k"] == "f16")]
 
 
-def compute_rate_given_attn(pp0: pd.DataFrame, attn_rate: float, model: ModelConfig = LLAMA_3B) -> float:
-    """compute_rate that makes f16 pp at depth 0 exact: F_w / compute_rate + F_attn / attn_rate = t_meas
+def compute_rate_given_attn(pp0: pd.DataFrame, attn_rate_prefill: float, model: ModelConfig = LLAMA_3B) -> float:
+    """compute_rate that makes f16 pp at depth 0 exact: F_w / compute_rate + F_attn / attn_rate_prefill = t_meas
     (mean over rows). pp512 is compute-bound on every platform, so t_DRAM does not enter."""
     if pp0.empty:
         raise ValueError("need an f16 pp row at depth 0 to fit compute_rate")
     rates = []
     for r in pp0.itertuples(index=False):
         n, t = int(r.n_prompt), r.avg_ns / 1e9
-        t_w = t - attn_flops(model, n, 0) / attn_rate
+        t_w = t - attn_flops(model, n, 0) / attn_rate_prefill
         if t_w <= 0:
-            raise ValueError("attn_rate too small: attention alone exceeds the measured pp time")
+            raise ValueError("attn_rate_prefill too small: attention alone exceeds the measured pp time")
         rates.append(weight_flops(model, n) / t_w)
     return sum(rates) / len(rates)
 
 
-def fit_compute_attn(df: pd.DataFrame, BW_DRAM: float,
-                     model: ModelConfig = LLAMA_3B) -> tuple[float, float, bool, float]:
-    """Joint fit of (compute_rate, attn_rate) on every f16 row (pp and tg, all depths).
-    For each trial attn_rate, compute_rate is pinned by pp at depth 0; attn_rate is searched on a log scale.
-    Returns (compute_rate, attn_rate, attn_hit_ceiling, mean |rel err|)."""
+def fit_compute_attn_prefill(df: pd.DataFrame, BW_DRAM: float,
+                             model: ModelConfig = LLAMA_3B) -> tuple[float, float, bool, float, pd.DataFrame]:
+    """Step 2. Joint fit of (compute_rate, attn_rate_prefill): for each trial attn_rate_prefill, compute_rate
+    is pinned by f16 pp at depth 0; attn_rate_prefill is searched on a log scale to fit f16 pp at depth > 0.
+    Returns (compute_rate, attn_rate_prefill, hit_ceiling, mean |rel err| over the fit rows, fit rows).
+    No f16 pp rows at depth > 0, or attention never visible: attn_rate_prefill = search ceiling, flagged."""
     pp0 = _pp0_rows(df)
-    rows = df[(df["type_k"] == "f16")]
-    # attn_rate must leave time for the weight matmuls in the pp0 rows
+    rows = df[_is_pp(df) & (df["type_k"] == "f16") & (df["n_depth"] > 0)]
     lo = max(attn_flops(model, int(r.n_prompt), 0) / (r.avg_ns / 1e9) for r in pp0.itertuples(index=False)) * 1.001
-    cr_single = compute_rate_given_attn(pp0, float("inf"), model)
-    hi = cr_single * ATTN_RATE_MAX_X
+    hi = compute_rate_given_attn(pp0, float("inf"), model) * ATTN_RATE_MAX_X
+    if rows.empty:
+        cr = compute_rate_given_attn(pp0, hi, model)
+        return cr, hi, True, float("nan"), rows
 
     def cost(log_ar: float) -> float:
         ar = 10 ** log_ar
         cr = compute_rate_given_attn(pp0, ar, model)
-        return _sq_cost(rows, _sim_rows(rows, BW_DRAM, cr, ar, None, model))
+        return _sq_cost(rows, _sim_rows(rows, BW_DRAM, cr, ar, ar, None, model))
 
     log_ar, at_ceiling = _fit_log1d(cost, math.log10(lo), math.log10(hi))
     ar = 10 ** log_ar
     cr = compute_rate_given_attn(pp0, ar, model)
-    errs = _rel_errors(rows, _sim_rows(rows, BW_DRAM, cr, ar, None, model))
-    return cr, ar, at_ceiling, sum(map(abs, errs)) / len(errs)
+    return cr, ar, at_ceiling, _mean_abs_err(rows, _sim_rows(rows, BW_DRAM, cr, ar, ar, None, model)), rows
 
 
-def fit_c_eff(df_q: pd.DataFrame, BW_DRAM: float, compute_rate: float, attn_rate: float,
-              model: ModelConfig = LLAMA_3B) -> tuple[float | None, float]:
-    """Least squares on relative error over log10(C_eff). Returns (C_eff, mean |error|).
-    C_eff is None when the codec time never helps (the best fit is 'infinitely fast codec')."""
-    sim = lambda C: _sim_rows(df_q, BW_DRAM, compute_rate, attn_rate, C, model)
+def fit_attn_decode(df: pd.DataFrame, BW_DRAM: float, compute_rate: float, attn_rate_prefill: float,
+                    model: ModelConfig = LLAMA_3B) -> tuple[float, bool, float, pd.DataFrame]:
+    """Step 3. attn_rate_decode by least squares (relative error) on f16 tg rows at all depths, with BW_DRAM and
+    compute_rate fixed. Returns (attn_rate_decode, hit_ceiling, mean |rel err|, fit rows). If decode attention
+    time is never visible (hidden behind DRAM), the rate is set to the search ceiling and flagged."""
+    rows = df[_is_tg(df) & (df["type_k"] == "f16")]
+    hi = compute_rate * ATTN_RATE_MAX_X
+    lo = ATTN_DECODE_MIN
+
+    def cost(log_ad: float) -> float:
+        return _sq_cost(rows, _sim_rows(rows, BW_DRAM, compute_rate, attn_rate_prefill, 10 ** log_ad, None, model))
+
+    log_ad, at_ceiling = _fit_log1d(cost, math.log10(lo), math.log10(hi))
+    ad = 10 ** log_ad
+    return ad, at_ceiling, _mean_abs_err(rows, _sim_rows(rows, BW_DRAM, compute_rate, attn_rate_prefill, ad,
+                                                          None, model)), rows
+
+
+def c_eff_rows(df: pd.DataFrame, platform: str) -> tuple[pd.DataFrame, pd.DataFrame, str]:
+    """Step 4 row choice: (fit rows, held-out rows, description). CPU (per-row software decode): q4_0 pp at
+    depth > 0; GPUs: q4_0 tg at all depths. Falls back to the other phase if the preferred rows are missing."""
+    q = df[df["type_k"] == C_EFF_FIT_KV]
+    pp_depth, tg = q[_is_pp(q) & (q["n_depth"] > 0)], q[_is_tg(q)]
+    if platform in SW_CODEC_PER_ROW_PLATFORMS:
+        fit, desc = (pp_depth, f"{C_EFF_FIT_KV} pp at depth > 0, per-query-row decode count") if not pp_depth.empty \
+            else (tg, f"{C_EFF_FIT_KV} decode (no {C_EFF_FIT_KV} prefill-at-depth rows found)")
+    else:
+        fit, desc = (tg, f"{C_EFF_FIT_KV} decode at all depths, once-per-chunk decode count") if not tg.empty \
+            else (pp_depth, f"{C_EFF_FIT_KV} pp at depth > 0 (no {C_EFF_FIT_KV} decode rows found)")
+    return fit, q.drop(index=fit.index), desc
+
+
+def fit_c_eff(df_q: pd.DataFrame, BW_DRAM: float, compute_rate: float, attn_rate_prefill: float,
+              attn_rate_decode: float, model: ModelConfig = LLAMA_3B,
+              platform: str | None = None) -> tuple[float | None, float]:
+    """Least squares on relative error over log10(C_eff), all rates fixed, calibration setup.
+    Returns (C_eff, mean |error|). C_eff is None when the codec time never helps (best fit = zero codec time)."""
+    sim = lambda C: _sim_rows(df_q, BW_DRAM, compute_rate, attn_rate_prefill, attn_rate_decode, C, model, platform)
     no_codec = _sq_cost(df_q, sim(float("inf")))
     log_c, at_top = _fit_log1d(lambda x: _sq_cost(df_q, sim(10 ** x)), *(math.log10(v) for v in C_EFF_RANGE))
     C = 10 ** log_c
     if at_top or _sq_cost(df_q, sim(C)) >= no_codec * (1 - 1e-9):
         C = None
-    errs = _rel_errors(df_q, sim(C if C else float("inf")))
-    return C, sum(map(abs, errs)) / len(errs)
+    return C, _mean_abs_err(df_q, sim(C if C else float("inf")))
 
 
 ###################################################################################
 #   DRIVER
 ###################################################################################
 def fit_platform(platform: str, df: pd.DataFrame, model: ModelConfig = LLAMA_3B) -> tuple[list[dict], list[dict]]:
-    """Fit one platform. Returns (constant rows, check rows)."""
+    """Fit one platform (steps 1-4 above). Returns (constant rows, check rows)."""
     df = _usable_rows(df)
     build = ",".join(sorted(df["build_commit"].astype(str).unique())) if "build_commit" in df else ""
-    srcs = lambda d: ";".join(sorted(d["source_file"].unique()))
-    is_dec = (df["n_prompt"] == 0) & (df["n_gen"] > 0)
-    is_pp = (df["n_prompt"] > 0) & (df["n_gen"] == 0)
-    f16_dec, q_dec = df[is_dec & (df["type_k"] == "f16")], df[is_dec & (df["type_k"] == C_EFF_FIT_KV)]
-    f16_pp0 = df[is_pp & (df["n_depth"] == 0) & (df["type_k"] == "f16")]
+    srcs = lambda d: ";".join(sorted(d["source_file"].unique())) if not d.empty else ""
 
-    f16_all = df[df["type_k"] == "f16"]
     BW_DRAM, BW_kv = fit_bw_dram(df, model)
-    compute_rate, attn_rate, attn_ceiling, attn_err = fit_compute_attn(df, BW_DRAM, model)
-    C_eff, c_err = (fit_c_eff(q_dec, BW_DRAM, compute_rate, attn_rate, model) if not q_dec.empty
-                    else (None, float("nan")))
-    c_capped = C_eff is None and not q_dec.empty
+    compute_rate, ap, ap_ceiling, ap_err, ap_rows = fit_compute_attn_prefill(df, BW_DRAM, model)
+    separate_decode = platform in SEPARATE_DECODE_ATTN_PLATFORMS
+    if separate_decode:
+        ad, ad_ceiling, ad_err, ad_rows = fit_attn_decode(df, BW_DRAM, compute_rate, ap, model)
+    else:                        # one attention rate: decode uses the prefill rate; error still reported on f16 tg
+        ad, ad_ceiling = ap, False
+        ad_rows = df[_is_tg(df) & (df["type_k"] == "f16")]
+        ad_err = _mean_abs_err(ad_rows, _sim_rows(ad_rows, BW_DRAM, compute_rate, ap, ad, None, model))
+    c_fit, c_held, c_desc = c_eff_rows(df, platform)
+    if not c_fit.empty:
+        C_eff, c_err = fit_c_eff(c_fit, BW_DRAM, compute_rate, ap, ad, model, platform)
+    else:
+        C_eff, c_err = None, float("nan")
+    c_capped = C_eff is None and not c_fit.empty
     if c_capped:                 # best fit wants zero (or negative) codec time: cap at 0 with an infinite rate
         C_eff = float("inf")
+    C_sim = C_eff if C_eff else float("inf")
 
     def mae(d):
-        e = _rel_errors(d, _sim_rows(d, BW_DRAM, compute_rate, attn_rate, C_eff if C_eff else float("inf"), model))
-        return 100 * sum(map(abs, e)) / len(e) if e else float("nan")
+        return 100 * _mean_abs_err(d, _sim_rows(d, BW_DRAM, compute_rate, ap, ad, C_sim, model, platform))
 
+    f16_tg, f16_pp0 = df[_is_tg(df) & (df["type_k"] == "f16")], _pp0_rows(df)
+    held_err = f"; held-out {C_EFF_FIT_KV} rows mean |err| {mae(c_held):.1f}%" if not c_held.empty else ""
     today = date.today().isoformat()
     base = {"platform": platform, "llama_build": build, "fitted_on": today}
     consts = [
         {**base, "name": "BW_DRAM", "value": BW_DRAM, "unit": "B/s",
          "method": f"W / intercept of f16 decode line fit (fit_decode_time). BW_kv from the slope = {BW_kv / 1e9:.2f} GB/s, "
                    f"not used (the simulator has one DRAM bandwidth). Error = simulated f16 decode vs measured "
-                   f"(with attn_rate)",
-         "n_points": len(f16_dec), "fit_mean_abs_err_pct": mae(f16_dec), "sources": srcs(f16_dec)},
+                   f"(with attn_rate_decode)",
+         "n_points": len(f16_tg), "fit_mean_abs_err_pct": mae(f16_tg), "sources": srcs(f16_tg)},
         {**base, "name": "compute_rate", "value": compute_rate, "unit": "FLOP/s",
-         "method": "weight-matmul rate: F_w / compute_rate + F_attn / attn_rate = measured f16 pp time at depth 0",
+         "method": "weight-matmul rate: F_w / compute_rate + F_attn / attn_rate_prefill = measured f16 pp time at "
+                   "depth 0 (fitted jointly with attn_rate_prefill)",
          "n_points": len(f16_pp0), "fit_mean_abs_err_pct": mae(f16_pp0), "sources": srcs(f16_pp0)},
-        {**base, "name": "attn_rate", "value": attn_rate, "unit": "FLOP/s",
-         "method": ("attention rate, joint least squares (relative error) with compute_rate on all f16 pp and tg "
-                    "rows, BW_DRAM fixed" + (f"; attention time never visible (hidden behind DRAM): set to the "
-                    f"search ceiling {ATTN_RATE_MAX_X:g} x compute_rate" if attn_ceiling else "")),
-         "n_points": len(f16_all), "fit_mean_abs_err_pct": 100 * attn_err, "sources": srcs(f16_all)},
+        {**base, "name": "attn_rate_prefill", "value": ap, "unit": "FLOP/s",
+         "method": ("attention rate for passes of > 1 token: least squares (relative error) on f16 pp rows at "
+                    "depth > 0, compute_rate pinned at depth 0, BW_DRAM fixed"
+                    + ("; no f16 pp rows at depth > 0 or attention never visible: set to the search ceiling "
+                       f"{ATTN_RATE_MAX_X:g} x compute_rate (flagged)" if ap_ceiling else "")),
+         "n_points": len(ap_rows), "fit_mean_abs_err_pct": 100 * ap_err, "sources": srcs(ap_rows)},
+        {**base, "name": "attn_rate_decode", "value": ad, "unit": "FLOP/s",
+         "method": (("attention rate for 1-token passes: least squares (relative error) on f16 tg rows at all "
+                     "depths, BW_DRAM and compute_rate fixed"
+                     + (f"; decode attention never visible (hidden behind DRAM): set to the search ceiling "
+                        f"{ATTN_RATE_MAX_X:g} x compute_rate (flagged)" if ad_ceiling else ""))
+                    if separate_decode else
+                    "set equal to attn_rate_prefill (one attention rate on this platform, Project Tracker); "
+                    "error = simulated f16 tg rows vs measured"),
+         "n_points": len(ad_rows), "fit_mean_abs_err_pct": 100 * ad_err, "sources": srcs(ad_rows)},
         {**base, "name": "C_eff", "value": C_eff if C_eff is not None else "", "unit": "ops/s",
-         "method": (f"least squares (relative error) on {C_EFF_FIT_KV} decode, simulator CAL setup "
-                    f"(SW codec, no fused kernel), BW_DRAM, compute_rate and attn_rate above"
+         "method": (f"least squares (relative error) on {c_desc}; calibration setup (SW codec, no fused kernel), "
+                    f"BW_DRAM, compute_rate and both attention rates fixed{held_err}"
                     if not c_capped and C_eff is not None else
-                    f"capped: {C_EFF_FIT_KV} decode is not slower than the no-codec model (best fit wants zero or "
-                    f"negative codec time), so C_eff = inf and SW codec time is 0"
-                    if c_capped else f"not fitted: no {C_EFF_FIT_KV} decode rows"),
-         "n_points": len(q_dec), "fit_mean_abs_err_pct": 100 * c_err if not q_dec.empty else float("nan"),
-         "sources": srcs(q_dec) if not q_dec.empty else ""},
+                    f"capped: {c_desc} is not slower than the no-codec model (best fit wants zero or negative "
+                    f"codec time), so C_eff = inf and SW codec time is 0 (flagged){held_err}"
+                    if c_capped else f"not fitted: no {C_EFF_FIT_KV} rows"),
+         "n_points": len(c_fit), "fit_mean_abs_err_pct": 100 * c_err if not c_fit.empty else float("nan"),
+         "sources": srcs(c_fit)},
         {**base, "name": "E_SW_OVERHEAD", "value": "", "unit": "dimensionless",
          "method": "not fitted: energy factor; the llama-bench CSVs have timing only. Literature estimate "
                    "used instead: constants.py E_SW_OVERHEAD_BY_PLATFORM",
          "n_points": 0, "fit_mean_abs_err_pct": float("nan"), "sources": ""},
     ]
 
+    c_fit_idx = set(c_fit.index)
     checks = []
-    sim = _sim_rows(df, BW_DRAM, compute_rate, attn_rate, C_eff if C_eff else float("inf"), model)
-    for r, s in zip(df.itertuples(index=False), sim):
+    sim = _sim_rows(df, BW_DRAM, compute_rate, ap, ad, C_sim, model, platform)
+    for idx, r, s in zip(df.index, df.itertuples(index=False), sim):
         test = f"pp{r.n_prompt}" if r.n_prompt > 0 else f"tg{r.n_gen}"
         if r.type_k == "f16" and r.n_gen > 0:
-            used = "BW_DRAM+attn_rate"
+            used = "BW_DRAM+attn_rate_decode"
         elif r.type_k == "f16" and r.n_prompt > 0 and r.n_depth == 0:
             used = "compute_rate"
         elif r.type_k == "f16" and r.n_prompt > 0:
-            used = "attn_rate"
-        elif r.type_k == C_EFF_FIT_KV and r.n_gen > 0:
+            used = "attn_rate_prefill"
+        elif idx in c_fit_idx:
             used = "C_eff"
         else:
             used = "held-out"
