@@ -22,6 +22,19 @@ Outputs. Every run overwrites the previous files (same names):
     analysis/plots/energy_total_<platform>.png    total energy: policies x 3 scenarios x {active, pasr}
     analysis/plots/energy_ranking_<platform>.png  policy order per (mode, scenario), lines link each policy
     analysis/plots/energy_saved_<platform>.png    % of B1's energy saved by each policy
+    analysis/plots/energy_waterfall_<platform>.png where P's saving vs B1 comes from, one panel per scenario
+                                                  (--waterfall-mode picks the DRAM mode, default active)
+    results/energy/energy_waterfall.csv           the data behind it, for every policy vs B1: one row per
+                                                  (platform, policy, scenario, mode, component), delta_J
+
+Waterfall components (policy minus B1, same platform/scenario/mode; they sum exactly to the energy difference):
+    runtime_background  chip static + DRAM background power x compute time: what finishing sooner saves
+    dram_traffic        energy of bytes moved to and from DRAM (weights + KV)
+    sram_traffic        energy of bytes moved to and from the scratchpad
+    sram_leakage        scratchpad leakage x compute time
+    codec               KV codec encode/decode energy
+    compute             FLOP energy (identical for every policy on the same trace, so ~0)
+    gaps_refill         tool-gap energy (M3 decisions) + scratchpad refills
 
 Run from the repo root:
     uv run python analysis/energy_robustness.py
@@ -45,7 +58,7 @@ from matplotlib.patches import Patch                                # noqa: E402
 from matplotlib.ticker import FuncFormatter                         # noqa: E402
 
 from model.model import DEFAULT_N_UBATCH, MEBI                      # noqa: E402
-from model.simulator import MissingConstantError, TraceSimulator    # noqa: E402
+from model.simulator import MissingConstantError, TraceSimulator, load_params, sram_leak_power   # noqa: E402
 from analysis.run_all import (MODES, build_policy, canonical_platform, find_traces,  # noqa: E402
                               summarize_run)
 
@@ -58,6 +71,22 @@ OUT_DIR = REPO_ROOT / "results" / "energy"
 PLOT_DIR = REPO_ROOT / "analysis" / "plots"
 SUMMARY_CSV = "energy_summary.csv"
 RANKING_CSV = "energy_ranking.csv"
+WATERFALL_CSV = "energy_waterfall.csv"
+WATERFALL_POLICY = "P"
+WATERFALL_STEPS = [   # (key, label on the chart)
+    ("runtime_background", "Shorter runtime:\nstatic + DRAM\nbackground"),
+    ("dram_traffic", "DRAM\ntraffic"),
+    ("sram_traffic", "SRAM\ntraffic"),
+    ("sram_leakage", "SRAM\nleakage"),
+    ("codec", "KV codec"),
+    ("compute", "Compute"),
+    ("gaps_refill", "Tool gaps\n+ refills"),
+]
+COLOR_SAVE, COLOR_COST, COLOR_NET = "#257de0", "#f47230", "#191919"
+# On the chart the small components are merged into one "Other" bar (the CSV keeps every component).
+PLOT_BARS = [("runtime_background", "Shorter\nruntime*"), ("dram_traffic", "DRAM\ntraffic"),
+             ("sram_leakage", "SRAM\nleakage"), ("other", "Other**")]
+OTHER_PARTS = ("sram_traffic", "codec", "compute", "gaps_refill")
 
 PLATFORM_LABELS = {"cpu": "CPU", "igpu": "iGPU (Arc, shared DDR5)", "4060": "RTX 4060 (GDDR6)"}
 # Reference palette (dataviz skill). Scenarios are ordered (cheap DRAM -> expensive DRAM): one blue ramp, light->dark
@@ -290,6 +319,118 @@ def plot_ranking(summary: pd.DataFrame, platform: str, subtitle: str, path: Path
     return path
 
 
+def energy_components(row) -> dict[str, float]:
+    """Split one run's total energy (J) into the waterfall components. They sum to energy_J exactly:
+    energy = compute + mem + codec + leak + refill + gaps, with leak = (SRAM leak + DRAM active background
+    + chip static) x compute time and mem = DRAM bytes + SRAM bytes."""
+    sp_bytes = int(round(row["sp_mib"] * MEBI))
+    prm = load_params(row["platform"], sp_bytes, row["scenario"])
+    t_compute = (row["prefill_ms"] + row["decode_ms"]) / 1e3            # sum of chunk times = what e_leak used
+    sram_leak = sram_leak_power(prm, sp_bytes) * t_compute
+    sram_bytes = (row["sram_kv_gib_prefill"] + row["sram_kv_gib_decode"]) * 2**30
+    sram_traffic = sram_bytes * prm.e_per_b_moved_SRAM if sram_bytes > 0 else 0.0
+    return {
+        "runtime_background": row["e_leak_mJ"] / 1e3 - sram_leak,
+        "dram_traffic": row["e_mem_mJ"] / 1e3 - sram_traffic,
+        "sram_traffic": sram_traffic,
+        "sram_leakage": sram_leak,
+        "codec": row["e_codec_mJ"] / 1e3,
+        "compute": row["e_compute_mJ"] / 1e3,
+        "gaps_refill": (row["gap_energy_mJ"] + row["e_refill_mJ"]) / 1e3,
+    }
+
+
+def build_waterfall(summary: pd.DataFrame) -> pd.DataFrame:
+    """Policy minus B1, per component, for every (platform, scenario, mode) and every policy but B1."""
+    keys = ["platform", "scenario", "mode"]
+    rows = []
+    for (platform, scenario, mode), g in summary.groupby(keys, sort=False):
+        base = g[g["policy"] == BASELINE]
+        if base.empty:
+            continue
+        b = base.iloc[0]
+        cb = energy_components(b)
+        for _, r in g[g["policy"] != BASELINE].iterrows():
+            cr = energy_components(r)
+            delta = {k: cr[k] - cb[k] for k in cb}
+            total = r["energy_J"] - b["energy_J"]
+            resid = total - sum(delta.values())
+            if abs(resid) > 1e-6 * max(1.0, b["energy_J"]):
+                raise RuntimeError(f"waterfall does not add up for {platform}/{scenario}/{mode}/{r['policy']}: "
+                                   f"residual {resid} J")
+            for order, (k, _) in enumerate(WATERFALL_STEPS):
+                rows.append({"platform": platform, "policy": r["policy"], "scenario": scenario, "mode": mode,
+                             "order": order, "component": k, "delta_J": delta[k],
+                             "delta_pct_of_B1": delta[k] / b["energy_J"] * 100,
+                             "B1_energy_J": b["energy_J"], "policy_energy_J": r["energy_J"],
+                             "B1_compute_s": (b["prefill_ms"] + b["decode_ms"]) / 1e3,
+                             "policy_compute_s": (r["prefill_ms"] + r["decode_ms"]) / 1e3})
+    return pd.DataFrame(rows)
+
+
+def plot_waterfall(wf: pd.DataFrame, platform: str, mode: str, subtitle: str, path: Path,
+                   policy: str = WATERFALL_POLICY) -> Path:
+    """One panel per scenario. Bars start at 0 (= B1) and step through each component's change; the last bar is the
+    net change. Blue = saves energy, orange = costs energy. All panels share the y-axis (J)."""
+    g = wf[(wf["platform"] == platform) & (wf["mode"] == mode) & (wf["policy"] == policy)]
+    scenarios = [sc for sc in SCENARIO_ORDER if (g["scenario"] == sc).any()]
+    # drop components that are ~0 in every panel (compute, usually)
+    keep = [k for k, _ in PLOT_BARS]
+    labels = dict(PLOT_BARS)
+    fig, axes = plt.subplots(1, len(scenarios), figsize=(4.6 * len(scenarios) + 0.8, 6.0), sharey=True,
+                             squeeze=False)
+    lo, hi = 0.0, 0.0
+    for ax, sc in zip(axes[0], scenarios):
+        _style(ax)
+        r = g[g["scenario"] == sc].set_index("component")
+        r.loc["other"] = r.loc[list(OTHER_PARTS)].sum(numeric_only=True)
+        r.loc["other", ["B1_energy_J", "policy_energy_J", "B1_compute_s", "policy_compute_s"]] = \
+            r.loc[OTHER_PARTS[0], ["B1_energy_J", "policy_energy_J", "B1_compute_s", "policy_compute_s"]]
+        level, x = 0.0, 0
+        width = 0.62
+        for k in keep:
+            d = r.loc[k, "delta_J"]
+            bottom, top = sorted((level, level + d))
+            ax.bar(x, top - bottom, width, bottom=bottom, color=COLOR_SAVE if d < 0 else COLOR_COST, zorder=3)
+            ax.plot([x + width / 2, x + 1 - width / 2], [level + d] * 2, color="#9c9c9c", linewidth=0.8, zorder=2)
+            ax.annotate(f"{d:+,.0f}", xy=(x, top if d >= 0 else bottom), xytext=(0, 3 if d >= 0 else -3),
+                        textcoords="offset points", ha="center", va="bottom" if d >= 0 else "top", fontsize=8.5,
+                        color=INK)
+            level += d
+            lo, hi = min(lo, level, bottom), max(hi, level, top)
+            x += 1
+        net = r.loc[[k for k, _ in WATERFALL_STEPS], "delta_J"].sum()
+        b1, pe = r["B1_energy_J"].iloc[0], r["policy_energy_J"].iloc[0]
+        ax.bar(x, net, width, color=COLOR_NET, zorder=3)
+        ax.annotate(f"{net:+,.0f} J\n({net / b1 * 100:+.1f}%)", xy=(x, min(net, 0)), xytext=(0, -3),
+                    textcoords="offset points", ha="center", va="top", fontsize=8.5, color=INK, fontweight="bold")
+        ax.axhline(0, color=INK, linewidth=1, zorder=4)
+        ax.set_xticks(range(len(keep) + 1))
+        ax.set_xticklabels([labels[k] for k in keep] + [f"Net\n{policy} vs B1"], fontsize=9, color=INK)
+        ax.tick_params(axis="x", length=0)
+        t_b1, t_p = r["B1_compute_s"].iloc[0], r["policy_compute_s"].iloc[0]
+        ax.set_title(f"{sc}\nB1 {b1:,.0f} J -> {policy} {pe:,.0f} J;  compute time {t_b1:,.0f} -> {t_p:,.0f} s",
+                     fontsize=9.5, color=INK, loc="left", pad=8)
+    span = hi - lo
+    axes[0, 0].set_ylim(lo - 0.16 * span, hi + 0.12 * span)
+    axes[0, 0].set_ylabel(f"Energy change vs B1 (J)", fontsize=10, color=INK)
+    axes[0, 0].yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+,.0f}" if v else "0"))
+    handles = [Patch(color=COLOR_SAVE, label="saves energy"), Patch(color=COLOR_COST, label="costs energy"),
+               Patch(color=COLOR_NET, label="net change")]
+    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.01, 0.895), ncol=3, frameon=False, fontsize=8.5,
+               labelcolor=INK_2)
+    fig.text(0.01, 0.015, "* chip static + DRAM background power x compute time: what finishing sooner saves.   "
+             "** SRAM traffic + KV codec + compute + tool gaps and refills, merged (each component is in "
+             "results/energy/energy_waterfall.csv).", ha="left", va="bottom", fontsize=8, color=INK_2)
+    label = PLATFORM_LABELS.get(platform, platform)
+    _titles(fig, f"Where {policy}'s energy saving comes from, {mode} DRAM in gaps: {label}", subtitle)
+    fig.tight_layout(rect=(0, 0.04, 1, 0.86))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=200, facecolor="white")
+    plt.close(fig)
+    return path
+
+
 ###################################################################################
 #   CLI
 ###################################################################################
@@ -306,6 +447,8 @@ def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     ap.add_argument("--out-dir", default=str(OUT_DIR), help="CSV output folder (default results/energy)")
     ap.add_argument("--plot-dir", default=str(PLOT_DIR), help="plot folder (default analysis/plots)")
     ap.add_argument("--no-plots", action="store_true", help="write the CSVs only")
+    ap.add_argument("--waterfall-mode", choices=list(MODE_SIM), default="active",
+                    help="DRAM mode shown in the waterfall plots (default active)")
     ap.add_argument("--quiet", action="store_true", help="no per-run progress lines")
     a = ap.parse_args(argv)
 
@@ -324,6 +467,9 @@ def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     summary, ranking = annotate(pd.DataFrame(rows))
     out_dir = Path(a.out_dir)
     written = write_outputs(summary, ranking, detail, out_dir)
+    waterfall = build_waterfall(summary)
+    waterfall.to_csv(out_dir / WATERFALL_CSV, index=False)
+    written.append(out_dir / WATERFALL_CSV)
     print(f"\nWrote {len(written)} CSVs to {out_dir} (plot from {out_dir / SUMMARY_CSV})")
     for r in ranking.itertuples(index=False):
         print(f"  {r.platform:<5} {r.mode:<6} {r.scenario:<13} {r.order_least_to_most}")
@@ -345,6 +491,8 @@ def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
                                   f"Energy saved vs B1, same scenario and DRAM mode: {label}", sub,
                                   p0 / f"energy_saved_{platform}.png", [p for p in POLICIES if p != BASELINE],
                                   fmt="{:.0f}%"))
+            made.append(plot_waterfall(waterfall, platform, a.waterfall_mode, sub,
+                                       p0 / f"energy_waterfall_{platform}.png"))
         print(f"Wrote {len(made)} plots to {p0}")
     return summary, ranking
 
