@@ -67,4 +67,4 @@ Traces go to [`traces/raw/`](../traces/raw/).
 
 ## Status
 
-The harness is complete and has been smoke-tested on the iGPU with `q4_0` KV. Full trace runs on all three platforms are next.
+The harness is complete and has been tested on all three platforms, iGPU, GPU, and CPU with 10 Tasks each with `-ctk` and `-ctv` at `q4_0` KV. Full trace runs on all three platforms are also uploaded to [`/results`](../results).
