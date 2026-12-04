@@ -88,7 +88,9 @@ class SimParams:
     e_per_flop: float | None = None
     # static / leakage power
     P_static: float | None = None
-    P_static_DRAM: float | None = None
+    P_active_static_DRAM: float | None = None     # W, whole DRAM (standby + refresh) while it is active:
+                                                  # compute, refill / write-back, flash transfers, exposed reload
+    P_precharge_static_DRAM: float | None = None  # W, whole DRAM (standby + refresh) idle in a gap, awake mode only
     P_leak_per_MB_SRAM: float | None = None
     # codec
     T_codec_tuner: float | None = None      # HW codec: T_codec = T_codec_tuner * BW_DRAM / (b_og * r)
@@ -105,7 +107,7 @@ class SimParams:
     e_intq_add: float | None = None
     # M3: tool-gap tier (retention, flash)
     p_ret_DRAM: float | None = None         # W per GB of DRAM holding KV during a gap (self-refresh)
-    gap_dram_mode: float | None = None      # 0 = awake (P_static_DRAM in gaps), 1 = pasr (p_ret_DRAM per GB)
+    gap_dram_mode: float | None = None      # 0 = awake (P_precharge_static_DRAM in gaps), 1 = pasr (p_ret_DRAM per GB)
     BW_flash_rd: float | None = None        # B/s
     BW_flash_wr: float | None = None        # B/s
     a_rd: float | None = None               # s, fixed latency per flash reload
@@ -137,13 +139,14 @@ def load_params(platform: str, sp_bytes: int = 0, scenario: str = "e_nominal",
     vals.update(SIM_GLOBAL)
     vals.update(SIM_PLATFORM[platform])
     vals.update(codec_op_energy(platform, scenario))   # stand-ins, see CODEC_OP_ENERGY in constants.py
-    vals["e_per_b_moved_DRAM"] = energy_const("e_dram", scenario)   # TODO: one value for all platforms today
+    vals["e_per_b_moved_DRAM"] = energy_const("e_dram", scenario)   # known limitation - one value for all platforms
     vals["e_per_b_moved_SRAM"] = e_sram_per_byte(sp_bytes, scenario) if sp_bytes > 0 else None
     vals["e_per_flop"] = e_per_flop(platform, scenario)
     vals["P_static"] = p_static(platform, scenario)
     vals["P_leak_per_MB_SRAM"] = energy_const("p_leak_sram_per_MB", scenario)   # W per MB (10^6 B)
     dram = PLATFORM_DRAM[platform]                                              # ddr5 / gddr6
-    vals["P_static_DRAM"] = energy_const(f"p_static_dram_{dram}", scenario)     # W, whole memory
+    vals["P_active_static_DRAM"] = energy_const(f"p_active_static_dram_{dram}", scenario)        # W, whole memory
+    vals["P_precharge_static_DRAM"] = energy_const(f"p_precharge_static_dram_{dram}", scenario)  # W, whole memory
     vals["p_ret_DRAM"] = energy_const(f"p_ret_dram_{dram}", scenario)           # W per GB (10^9 B)
     vals["e_flash_rd"] = vals["e_flash_wr"] = energy_const("e_ssd", scenario)   # pure assumption; override with --set
     for name, value in (overrides or {}).items():
@@ -160,13 +163,22 @@ def load_params(platform: str, sp_bytes: int = 0, scenario: str = "e_nominal",
 
 def p_ret_eff(prm: SimParams) -> float:
     """DRAM retention power per GB actually charged in gaps: p_ret_DRAM * gap_dram_mode.
-    0 in awake mode (holding KV costs nothing beyond P_static_DRAM); p_ret_DRAM in pasr mode."""
+    Computed per call; the p_ret_DRAM constant itself is never changed.
+    0 in awake mode (holding KV costs nothing beyond P_precharge_static_DRAM); p_ret_DRAM in pasr mode."""
     return prm.p_ret_DRAM * prm.gap_dram_mode
 
 
 def gap_background_power(prm: SimParams) -> float:
-    """DRAM background power during a tool gap, paid by every policy: P_static_DRAM in awake mode, 0 in pasr."""
-    return prm.P_static_DRAM * (1 - prm.gap_dram_mode)
+    """DRAM background power while the DRAM sits idle in a tool gap, paid by every policy:
+    P_precharge_static_DRAM in awake mode, 0 in pasr. Charged for g - t_move (time with no DRAM transfers);
+    transfers inside the gap are charged at active_background_power() by the gap policy."""
+    return prm.P_precharge_static_DRAM * (1 - prm.gap_dram_mode)
+
+
+def active_background_power(prm: SimParams) -> float:
+    """Background power while the DRAM is active outside the chunk loop (GATE write-back / refill,
+    EVICT transfers, exposed reload): P_active_static_DRAM + P_static (SRAM leakage is added separately)."""
+    return prm.P_active_static_DRAM + prm.P_static
 
 
 ###################################################################################
@@ -228,8 +240,8 @@ def required_params(policy: PolicyConfig, uses_codec: bool, holds_kv: bool = Tru
                     uses_m3: bool = False) -> list[str]:
     """Constants this policy actually touches. uses_codec: some step runs with r != 1.
     holds_kv: KV survives tool gaps (any gap policy but drop) -> DRAM retention. uses_m3: TierController."""
-    need = ["BW_DRAM", "e_per_b_moved_DRAM", "compute_rate", "attn_rate", "e_per_flop", "P_static", "P_static_DRAM",
-            "gap_dram_mode"]
+    need = ["BW_DRAM", "e_per_b_moved_DRAM", "compute_rate", "attn_rate", "e_per_flop", "P_static",
+            "P_active_static_DRAM", "P_precharge_static_DRAM", "gap_dram_mode"]
     if holds_kv:
         need += ["p_ret_DRAM"]
     if uses_m3:
@@ -500,8 +512,11 @@ class GapContext:
 class GapOutcome:
     """What gap k did, charged on step k+1. Energies in J, times in s, bytes in B."""
     e_gap_kv: float = 0.0             # KV-dependent gap energy (SRAM leakage if retained, DRAM retention,
-                                      # flash moves). The coordinator adds the gap background
-                                      # P_static_DRAM * g * (1 - gap_dram_mode) on top.
+                                      # write-back, flash moves and the active DRAM background during them).
+                                      # The coordinator adds the idle gap background
+                                      # P_precharge_static_DRAM * (g - t_move) * (1 - gap_dram_mode) on top.
+    t_move: float = 0.0               # time inside the gap with DRAM transfers (GATE write-back, EVICT
+                                      # write / reload); excluded from the precharge background
     kv_bytes_held_dram: float = 0.0   # KV bytes resident in DRAM during the gap
     kv_byte_s: float | None = None    # KV byte-seconds of the gap; None -> kv_bytes_held_dram * g
     drop_kv: bool = False             # next step re-prefills everything (R = 0, S_start = 0)
@@ -540,7 +555,7 @@ def sram_leak_power(params: SimParams, sp_bytes: int) -> float:
 class KeepGap(GapPolicy):
     """B1 gap behaviour (and P-M3): KV stays put through the gap. Pinned SRAM keeps leaking; DRAM KV pays
     retention p_ret_DRAM per GB held, pasr mode only (spec: B1 must pay retention too, or the comparison
-    with P is unfair). In awake mode the KV costs nothing extra; the coordinator charges P_static_DRAM."""
+    with P is unfair). In awake mode the KV costs nothing extra; the coordinator charges P_precharge_static_DRAM."""
     name = "keep"
 
     def decide(self, ctx: GapContext):
@@ -555,7 +570,7 @@ class KeepGap(GapPolicy):
 class DropGap(GapPolicy):
     """B0 gap behaviour: all KV discarded at the end of every step; the next step re-prefills everything.
     Nothing is held, so no KV gap energy (an empty scratchpad is assumed gated). In awake mode the
-    coordinator still charges the gap background P_static_DRAM * g (spec: B0 gap energy)."""
+    coordinator still charges the gap background P_precharge_static_DRAM * g (spec: B0 gap energy)."""
     name = "drop"
 
     def decide(self, ctx: GapContext):
@@ -608,13 +623,16 @@ class TierController(GapPolicy):
     Estimates in decide() use the same cost formulas the coordinator / apply() charge, so the
     controller chooses on the numbers it is billed with.
 
-    Deviations from the written spec (to review):
-      * GATE refill cost = DRAM read + SRAM write + background power for the refill time, because that
-        is what TraceSimulator._refill() charges (the spec counted only the SRAM write).
-      * EVICT reload start: if the next request arrives before the planned start t_s, the reload starts
-        at the arrival, so t_exposed = max(0, min(t_s, g) + t_r - g) <= t_r.
+    DRAM power: while data moves (GATE write-back / refill, EVICT write / reload, exposed reload) the DRAM is
+    active and pays P_active_static_DRAM + P_static; retention p_ret_DRAM applies only while the KV sits idle in
+    DRAM; the coordinator charges P_precharge_static_DRAM (awake mode) for the idle rest of the gap, g - t_move.
+    EVICT reload start: t_s_eff = min(t_s, g), so a request that arrives early starts the reload at once.
+    Predictor: the first gap seen for a tool sets gap_pred = g; the EWMA applies from the second gap on.
+
+    Implementation notes:
       * DROP discards both tiers, so it overrides D1 (no write-back, no leakage).
       * Tool names are lower-cased for the predictor (the harness writes the model's spelling).
+      * Aborted EVICT also charges P_flash_active * g (0 by default), the same as a completed one.
     """
 
     def __init__(self, predictor: str = "ewma", alpha: float = 0.5, g0: float = 0.0,
@@ -663,7 +681,10 @@ class TierController(GapPolicy):
 
     def update(self, tool: str, g: float) -> None:
         k = self._key(tool)
-        self.gap_pred[k] = self.alpha * g + (1 - self.alpha) * self.gap_pred.get(k, self.g0)
+        if self.n_seen.get(k, 0) == 0:
+            self.gap_pred[k] = g                 # first observation: no prior to average with
+        else:
+            self.gap_pred[k] = self.alpha * g + (1 - self.alpha) * self.gap_pred[k]
         self.n_seen[k] = self.n_seen.get(k, 0) + 1
 
     # ---- shared cost pieces (used by decide() for estimates and apply() for charges) ----
@@ -676,15 +697,23 @@ class TierController(GapPolicy):
         return p_ret_eff(prm) * (B / 1e9) * t        # 0 in awake mode (spec: p_ret_DRAM * gap_dram_mode)
 
     @staticmethod
-    def _writeback_energy(prm: SimParams, B_sram: float) -> float:
-        """GATE now: read the pinned KV out of SRAM, write it to DRAM."""
-        return B_sram * (prm.e_per_b_moved_SRAM + prm.e_per_b_moved_DRAM)
+    def _sram_move_time(prm: SimParams, B_sram: float) -> float:
+        """Time to move B_sram between SRAM and DRAM; reads and writes overlap, so the slower sets it.
+        Same for the GATE write-back (t_wb) and the refill (t_refill)."""
+        return max(B_sram / prm.BW_DRAM, B_sram / prm.BW_SRAM) if B_sram > 0 else 0.0
+
+    def _writeback_energy(self, ctx: GapContext, B_sram: float) -> float:
+        """GATE now: read the pinned KV out of SRAM, write it to DRAM, plus background power during t_wb."""
+        prm = ctx.params
+        t_wb = self._sram_move_time(prm, B_sram)
+        P_bg = self._leak(ctx) + active_background_power(prm)
+        return B_sram * (prm.e_per_b_moved_SRAM + prm.e_per_b_moved_DRAM) + P_bg * t_wb
 
     def _refill_estimate(self, ctx: GapContext, B_sram: float) -> float:
         """GATE at step k+1: mirrors TraceSimulator._refill (DRAM read + SRAM write + background power)."""
         prm = ctx.params
-        t = max(B_sram / prm.BW_DRAM, B_sram / prm.BW_SRAM)
-        P_bg = self._leak(ctx) + prm.P_static_DRAM + prm.P_static
+        t = self._sram_move_time(prm, B_sram)
+        P_bg = self._leak(ctx) + active_background_power(prm)
         return B_sram * (prm.e_per_b_moved_DRAM + prm.e_per_b_moved_SRAM) + P_bg * t
 
     @staticmethod
@@ -709,7 +738,7 @@ class TierController(GapPolicy):
             d1 = "NONE"
         else:
             E_retain = self._leak(ctx) * g_hat
-            E_gate = self._writeback_energy(prm, B_sram) + self._refill_estimate(ctx, B_sram)
+            E_gate = self._writeback_energy(ctx, B_sram) + self._refill_estimate(ctx, B_sram)
             est.update(E_retain=E_retain, E_gate=E_gate)
             d1 = self.force_d1 or ("GATE" if E_gate < E_retain else "RETAIN")
         B = B_dram + (B_sram if d1 == "GATE" else 0.0)
@@ -721,8 +750,8 @@ class TierController(GapPolicy):
 
         margin = self.margin_frac * g_hat
         t_w, t_r = self._evict_times(prm, B) if B > 0 else (0.0, 0.0)
-        E_evict = (self._evict_move_energy(prm, B) + self._retain_dram(prm, B, t_w + t_r)
-                   + prm.P_flash_active * (t_w + t_r))
+        E_evict = (self._evict_move_energy(prm, B) + active_background_power(prm) * (t_w + t_r)
+                   + prm.P_flash_active * (t_w + t_r))     # DRAM active during transfers
         evict_fits = B > 0 and t_w + t_r + margin <= g_hat
         opts["EVICT"] = (E_evict, 0.0) if evict_fits else None
 
@@ -749,6 +778,7 @@ class TierController(GapPolicy):
         prm, o = ctx.params, GapOutcome()
         e = 0.0
         t_exposed = 0.0
+        t_move = 0.0
 
         if plan.d2 == "DROP":
             o.drop_kv, o.s_start = True, 0
@@ -758,7 +788,8 @@ class TierController(GapPolicy):
             if plan.d1 == "RETAIN":
                 e += self._leak(ctx) * g_s
             elif plan.d1 == "GATE":
-                e += self._writeback_energy(prm, plan.B_sram)
+                e += self._writeback_energy(ctx, plan.B_sram)
+                t_move += self._sram_move_time(prm, plan.B_sram)   # t_wb
                 o.b_reload_sram += plan.B_sram          # read out of SRAM
                 o.b_reload_dram += plan.B_sram          # written to DRAM
                 o.s_start = 0                           # coordinator refills SRAM before step k+1
@@ -768,27 +799,35 @@ class TierController(GapPolicy):
                 e += self._retain_dram(prm, B, g_s)
                 o.kv_bytes_held_dram, o.kv_byte_s = B, B * g_s
             elif g_s < plan.t_w:                        # EVICT aborted: gap ended mid-write
-                partial = min(B, prm.BW_flash_wr * g_s)
-                e += (partial * (prm.e_per_b_moved_DRAM + prm.e_flash_wr) + self._retain_dram(prm, B, g_s)
+                partial = min(B, prm.BW_flash_wr * max(0.0, g_s - prm.a_wr))
+                # DRAM is read for the whole gap: active background, no retention
+                e += (partial * (prm.e_per_b_moved_DRAM + prm.e_flash_wr) + active_background_power(prm) * g_s
                       + prm.P_flash_active * g_s)
+                t_move += g_s
                 o.b_flash_wr, o.b_reload_dram = partial, partial
                 o.kv_bytes_held_dram, o.kv_byte_s = B, B * g_s
             else:                                       # EVICT completed
                 t_s = max(plan.t_w, plan.g_hat - plan.t_r - plan.margin)   # planned reload start
-                t_start = min(t_s, g_s)                 # next request arrived early -> start now
-                t_exposed = max(0.0, t_start + plan.t_r - g_s)
-                resident = plan.t_w + max(0.0, g_s - t_start)
-                e += (self._evict_move_energy(prm, B) + self._retain_dram(prm, B, resident)
-                      + prm.P_flash_active * (plan.t_w + plan.t_r))
+                t_s_eff = min(t_s, g_s)                 # next request arrived early -> start now
+                t_exposed = max(0.0, t_s_eff + plan.t_r - g_s)
+                idle_in_dram = max(0.0, g_s - t_s_eff - plan.t_r)          # reloaded, waiting for step k+1
+                resident = plan.t_w + (g_s - t_s_eff)                      # KV bytes in DRAM (for KV byte-s)
+                e += (self._evict_move_energy(prm, B)
+                      + active_background_power(prm) * (plan.t_w + plan.t_r)   # DRAM active during transfers
+                      + prm.P_flash_active * (plan.t_w + plan.t_r)
+                      + self._retain_dram(prm, B, idle_in_dram))
+                if plan.d1 == "RETAIN":                 # scratchpad still powered while the reload finishes
+                    e += self._leak(ctx) * t_exposed
+                t_move += plan.t_w + min(plan.t_r, g_s - t_s_eff)
                 o.b_flash_wr, o.b_flash_rd = B, B
                 o.b_reload_dram = o.b_reload_dram + 2 * B   # DRAM read on the way out, write on the way back
                 o.kv_bytes_held_dram, o.kv_byte_s = B, B * resident
 
-        o.e_gap_kv, o.t_exposed = e, t_exposed
+        o.e_gap_kv, o.t_exposed, o.t_move = e, t_exposed, t_move
         o.decision = f"{plan.d1}+{plan.d2}"
         wasted = max(0, ctx.T_end - next_cached_tokens) * ctx.kv_tok_bytes if plan.d2 != "DROP" else 0.0
         o.log = {"g_hat_ms": plan.g_hat * 1e3, "d1": plan.d1, "d2": plan.d2, "B_sram": plan.B_sram,
-                 "B": plan.B, "t_exposed_ms": t_exposed * 1e3, "e_kv_mJ": e * 1e3, "wasted_bytes": wasted,
+                 "B": plan.B, "t_exposed_ms": t_exposed * 1e3, "t_move_ms": t_move * 1e3, "e_kv_mJ": e * 1e3, "wasted_bytes": wasted,
                  **{f"est_{k}": v for k, v in plan.est.items()}}
         if self.predictor == "ewma":
             self.update(ctx.tool_name, g_s)
@@ -906,7 +945,7 @@ class TraceSimulator:
         t_codec = m2.t_de + m2.t_en
         t = combine_time(t_comp, t_dram, m1.t_SRAM, t_codec, pol.sw_codec)
         # 6. leakage / static
-        e_leak = (sram_leak_power(prm, pol.sp_bytes) + prm.P_static_DRAM + prm.P_static) * t
+        e_leak = (sram_leak_power(prm, pol.sp_bytes) + prm.P_active_static_DRAM + prm.P_static) * t
         # 7. chunk energy
         e = e_comp + e_mem + m2.e_codec + e_leak
         # 8. accumulate under the chunk's tag
@@ -949,7 +988,7 @@ class TraceSimulator:
             return S, z
         b = sf.kv_tok_bytes * refill_toks
         t = max(b / prm.BW_DRAM, b / prm.BW_SRAM)
-        P_bg = sram_leak_power(prm, self.policy.sp_bytes) + prm.P_static_DRAM + prm.P_static
+        P_bg = sram_leak_power(prm, self.policy.sp_bytes) + active_background_power(prm)
         e = b * prm.e_per_b_moved_DRAM + b * prm.e_per_b_moved_SRAM + P_bg * t
         return S + refill_toks, {"t": t, "e": e, "b_dram": b, "b_sram": b}
 
@@ -981,7 +1020,8 @@ class TraceSimulator:
             if pending is not None:
                 gctx, decision, g_prev = pending
                 outcome = self.gap.apply(decision, gctx, g_prev, int(row.cached_tokens))
-                gap_bg_e = gap_background_power(prm) * g_prev   # awake: whole DRAM; pasr: 0
+                # idle part of the gap only (transfers are charged at active power by the gap policy)
+                gap_bg_e = gap_background_power(prm) * max(0.0, g_prev - outcome.t_move)   # awake: whole DRAM; pasr: 0
                 if outcome.s_start is not None:
                     S_start = outcome.s_start
                 if outcome.drop_kv:
@@ -1223,7 +1263,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-fused", action="store_true", help="no fused kernel: new KV is re-read (llama.cpp)")
     ap.add_argument("--chunk", type=int, default=DEFAULT_N_UBATCH, help="prefill micro-batch size c")
     ap.add_argument("--gap-dram-mode", choices=("awake", "pasr"), default=None,
-                    help="DRAM state in tool gaps: awake (default: P_static_DRAM for every policy) or pasr "
+                    help="DRAM state in tool gaps: awake (default: P_precharge_static_DRAM for every policy) or pasr "
                          "(idealised partial-array self-refresh: p_ret_DRAM per GB of KV held). Recorded in run_id")
     ap.add_argument("--t-codec-tuner", type=float, default=None,
                     help="HW codec throughput factor: T_codec = tuner * BW_DRAM / (b_og * r) "

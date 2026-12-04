@@ -39,16 +39,22 @@ GUESS_SCALE = {"low": 0.5, "nom": 1.0, "high": 2.0}
 # SRAM leakage: no Intel 4 SRAM leakage data, so raw is a TSMC node's measured leakage and the
 # columns span best to worst case for Intel 4: Base / 2, Base, Base * 3.
 SRAM_LEAK_SCALE = {"low": 0.5, "nom": 1.0, "high": 3.0}
-# DRAM background (standby) power: raw = active standby (IDD3N); low = precharge standby (IDD2N);
-# high = nominal x 1.15 for assumed voltage-regulator loss.
-DDR5_STATIC_SCALE = {"low": 0.5064 / 1.2702, "nom": 1.0, "high": 1.15}
-GDDR6_STATIC_SCALE = {"low": 1.84 / 2.648, "nom": 1.0, "high": 1.15}
-# DRAM self-refresh retention: raw = datasheet max self-refresh (high-temperature / max case), so it is the
-# high column; nominal 0.7x and low 0.5x are pure assumptions.
-DRAM_RET_SCALE = {"low": 0.5, "nom": 0.7, "high": 1.0}
+# DRAM background power: raw = standby power + average refresh power P_refresh (IDD2N/IDD3N are measured
+# with no refresh commands, so refresh is added). high = raw x 1.15 for assumed voltage-regulator loss.
+# low = power-down current + P_refresh, as a ratio of raw (refresh still runs in power-down), except
+# GDDR6 active: 0.9 assumed (the GPU streams from memory during compute, so active power-down is unrealistic).
+DDR5_ACTIVE_STATIC_SCALE = {"low": 0.94, "nom": 1.0, "high": 1.15}
+DDR5_PRECHARGE_STATIC_SCALE = {"low": 0.875, "nom": 1.0, "high": 1.15}
+GDDR6_ACTIVE_STATIC_SCALE = {"low": 0.9, "nom": 1.0, "high": 1.15}
+GDDR6_PRECHARGE_STATIC_SCALE = {"low": 0.79, "nom": 1.0, "high": 1.15}
+# DRAM self-refresh retention: raw = datasheet max self-refresh, so it is the high column; nominal and low
+# are pure assumptions. DDR5 raw is the 85-95 C extended-temperature current (0.7x nom, 0.5x low); GDDR6 raw
+# is the 0-85 C max, with no extended-temperature margin to remove (0.8x nom, 0.6x low).
+DDR5_RET_SCALE = {"low": 0.5, "nom": 0.7, "high": 1.0}
+GDDR6_RET_SCALE = {"low": 0.6, "nom": 0.8, "high": 1.0}
 
 ADVANTECH_DDR5 = ("Advantech SQR-SD5N16G5K6HNAG DDR5-5600 16GB SODIMM datasheet (SK hynix dies; stand-in for our "
-                  "SK hynix 2x8GB hmcg66agbsa092n). VDD=VDDQ=1.1 V, VPP=1.8 V; currents assumed per module")
+                  "SK hynix 2x8GB hmcg66agbsa092n). VDD=VDDQ=1.1 V, VPP=1.8 V; currents assumed per module (per die would give unrealistic power)")
 SAMSUNG_GDDR6 = ("Samsung K4Z80325BC GDDR6 8Gb datasheet, 1.35 V (16 Gbps), VPP=1.8 V with IPP 10 mA; x4 chips "
                  "(RTX 4060 laptop: 4 x 2GB, 32-bit each). 8Gb part vs likely 16Gb chips: probably slightly low")
 
@@ -99,25 +105,41 @@ E_CONST = {
                            "label": "scaled from published", "group": "sram_leak"},
 
     # ---- DRAM background power (W, whole memory), per DRAM type (PLATFORM_DRAM picks it).
-    #      Charged during compute always, and during tool gaps only in awake mode (gap_dram_mode = 0).
-    "p_static_dram_ddr5":  {"unit": "W", "raw": 1.2702, **DDR5_STATIC_SCALE,
-                            "source": ADVANTECH_DDR5 + ". IDD3N 960 mA / IPP 119 mA -> 1.2702 W (nom); "
-                                      "IDD2N 408 / 32 mA -> 0.5064 W (low); nom x 1.15 VR loss (high)",
-                            "label": "scaled from published", "group": "static_dram"},
-    "p_static_dram_gddr6": {"unit": "W", "raw": 2.648, **GDDR6_STATIC_SCALE,
-                            "source": SAMSUNG_GDDR6 + ". IDD3N 477 mA -> 0.662 W/chip, 2.648 W (nom); "
-                                      "IDD2N 327 mA -> 1.84 W (low); nom x 1.15 VR loss (high)",
-                            "label": "scaled from published", "group": "static_dram"},
+    #      raw = standby power + average refresh power P_refresh = (P_IDD5 - P_IDD3N) * tRFC / tREFI.
+    #      Active: charged during compute, GATE write-back / refill, EVICT transfers and exposed reload.
+    #      Precharge: charged during the idle part of tool gaps, awake mode only (gap_dram_mode = 0).
+    "p_active_static_dram_ddr5":    {"unit": "W", "raw": 1.2702 + 0.105, **DDR5_ACTIVE_STATIC_SCALE,
+                                     "source": ADVANTECH_DDR5 + ". IDD3N 960 mA / IPP 119 mA -> 1.2702 W, + P_refresh "
+                                               "0.105 W (IDD5B 1832 / 360 mA -> 2.663 W; tRFC1 295 ns, tREFI 3.9 us, "
+                                               "JEDEC JESD79-5) = 1.3752 W (nom); low = IDD3P 896 / 110 mA -> 1.184 W "
+                                               "+ P_refresh = 0.94x; high = nom x 1.15 VR loss",
+                                     "label": "scaled from published", "group": "static_dram"},
+    "p_precharge_static_dram_ddr5": {"unit": "W", "raw": 0.5064 + 0.105, **DDR5_PRECHARGE_STATIC_SCALE,
+                                     "source": ADVANTECH_DDR5 + ". IDD2N 408 mA / IPP 32 mA -> 0.5064 W, + P_refresh "
+                                               "0.105 W = 0.6114 W (nom); low = IDD2P 345 / 28 mA -> 0.430 W + "
+                                               "P_refresh = 0.875x; high = nom x 1.15 VR loss",
+                                     "label": "scaled from published", "group": "static_dram"},
+    "p_active_static_dram_gddr6":   {"unit": "W", "raw": 2.648 + 0.155, **GDDR6_ACTIVE_STATIC_SCALE,
+                                     "source": SAMSUNG_GDDR6 + ". IDD3N 477 mA -> 0.662 W/chip, 2.648 W, + P_refresh "
+                                               "0.155 W (IDD5 830 / IPP5 85 mA -> 1.274 W/chip; tRFCab 120 ns, tREFI "
+                                               "1.9 us) = 2.803 W (nom); low 0.9x assumed (IDD3P gives 0.58x, but the "
+                                               "GPU streams from memory during compute); high = nom x 1.15 VR loss",
+                                     "label": "scaled from published", "group": "static_dram"},
+    "p_precharge_static_dram_gddr6": {"unit": "W", "raw": 1.836 + 0.155, **GDDR6_PRECHARGE_STATIC_SCALE,
+                                      "source": SAMSUNG_GDDR6 + ". IDD2N 327 mA -> 0.459 W/chip, 1.836 W, + P_refresh "
+                                                "0.155 W = 1.991 W (nom); low = IDD2P 248 mA -> 1.411 W + P_refresh "
+                                                "= 0.79x; high = nom x 1.15 VR loss",
+                                      "label": "scaled from published", "group": "static_dram"},
 
     # ---- DRAM self-refresh retention (W per GB of DRAM holding KV, GB = 10^9 B). Used only in pasr mode
     #      (gap_dram_mode = 1, idealised partial-array self-refresh).
-    "p_ret_dram_ddr5":  {"unit": "W/GB", "raw": 33.4e-3, **DRAM_RET_SCALE,
+    "p_ret_dram_ddr5":  {"unit": "W/GB", "raw": 33.4e-3, **DDR5_RET_SCALE,
                          "source": ADVANTECH_DDR5 + ". IDD6E (85-95 C) 410 mA / IPP 68 mA -> 0.5734 W per "
                                    "16 GiB = 33.4 mW/GB (high); 0.7x nom, 0.5x low assumed",
                          "label": "scaled from published", "group": "dram_ret"},
-    "p_ret_dram_gddr6": {"unit": "W/GB", "raw": 103e-3, **DRAM_RET_SCALE,
+    "p_ret_dram_gddr6": {"unit": "W/GB", "raw": 103e-3, **GDDR6_RET_SCALE,
                          "source": SAMSUNG_GDDR6 + ". IDD6 (0-85 C max) 150 mA -> 0.221 W/chip, 0.88 W per "
-                                   "8 GiB = 103 mW/GB (high); 0.7x nom, 0.5x low assumed",
+                                   "8 GiB = 103 mW/GB (high); 0.8x nom, 0.6x low assumed",
                          "label": "scaled from published", "group": "dram_ret"},
 
     # ---- DRAM (per byte). Horowitz: 1.3 to 2.6 nJ per 64-bit access; raw is the midpoint / 8 bytes.
@@ -146,12 +168,15 @@ E_CONST = {
 # Which scale column each group uses in each scenario.
 # e_pessimistic hurts the tier (cheap DRAM, expensive SRAM/ops/SSD, leaky SRAM, low static and DRAM
 # background power, low DRAM retention), e_optimistic is the reverse.
+# SRAM corner needs to match static. E.g., if transistors are hot and leaky for SRAM, would also most likely
+# be true for the static power as well. That said higher static power usually means a faster compute speeds
+# and higher compute speeds means less time active so lower overall energy.
 SCENARIOS = {
     "e_nominal":     {"op": "nom",  "sram": "nom",  "dram": "nom",  "ssd": "nom",  "static": "nom",
                       "sram_leak": "nom",  "static_dram": "nom",  "dram_ret": "nom"},
-    "e_pessimistic": {"op": "high", "sram": "high", "dram": "low",  "ssd": "high", "static": "low",
+    "e_pessimistic": {"op": "high", "sram": "high", "dram": "low",  "ssd": "high", "static": "high",
                       "sram_leak": "high", "static_dram": "low",  "dram_ret": "low"},
-    "e_optimistic":  {"op": "low",  "sram": "low",  "dram": "high", "ssd": "low",  "static": "high",
+    "e_optimistic":  {"op": "low",  "sram": "low",  "dram": "high", "ssd": "low",  "static": "low",
                       "sram_leak": "low",  "static_dram": "high", "dram_ret": "high"},
 }
 
@@ -222,9 +247,11 @@ SIM_GLOBAL = {
                                  # this avoids most of the overhead of software (see Dally)
     # (E_SW_OVERHEAD is per platform: see E_SW_OVERHEAD_BY_PLATFORM below.)
     # ---- M3 (tool-gap tier controller). e_flash_rd / e_flash_wr default to E_CONST["e_ssd"] (see load_params).
-    # (P_static_DRAM and p_ret_DRAM are per DRAM type in E_CONST, picked by PLATFORM_DRAM.)
+    # (P_active_static_DRAM, P_precharge_static_DRAM and p_ret_DRAM are per DRAM type in E_CONST,
+    #  picked by PLATFORM_DRAM.)
     "gap_dram_mode": 0,          # DRAM state during tool gaps. 0 = awake (default, realistic for our DDR5:
-                                 # whole DRAM pays P_static_DRAM, holding KV costs nothing extra).
+                                 # whole DRAM pays P_precharge_static_DRAM while idle, holding KV costs
+                                 # nothing extra).
                                  # 1 = pasr (idealised partial-array self-refresh: only the KV pays
                                  # p_ret_DRAM per GB, no background). Set per run with --gap-dram-mode.
     # (BW_flash_rd/wr and a_rd/wr are per platform, fitted from the slot save/restore run: see SIM_PLATFORM.)

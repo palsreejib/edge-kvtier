@@ -5,7 +5,7 @@ For every agent trace (one per platform) and both DRAM gap modes it runs:
 With the three traces in traces/raw/ that is 7 policies x 3 platforms x 2 modes = 42 simulator runs.
 
 Modes (DRAM state during tool gaps, the simulator's gap_dram_mode):
-    awake  every policy pays P_static_DRAM through the gap (gap_dram_mode = 0)
+    awake  every policy pays P_precharge_static_DRAM through the idle part of the gap (gap_dram_mode = 0)
     pasr   idealised partial-array self-refresh, p_ret_DRAM per GB of KV held (gap_dram_mode = 1)
 
 Outputs (default results/sim/):
