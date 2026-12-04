@@ -161,10 +161,26 @@ STEP_COLS = ["trace", "platform", "backend", "kv_type", "task_id", "step", "ctx_
              "prefill_tokens", "out_tokens", "decode_passes",
              "sim_prefill_ms", "meas_prefill_ms", "prefill_err_pct", "prefill_ratio",
              "sim_decode_ms", "meas_decode_ms", "decode_err_pct", "decode_ratio", "excluded", "exclude_reason"]
-TRACE_CAL_DECIMALS = {"sim_ms": 1, "meas_ms": 1, "sim_tok_s": 2, "meas_tok_s": 2, "err_pct": 2,
+# Software overhead: llama-server time that does not scale with the modeled work (request handling, building the
+# compute graph for a new batch size, launching the backend's kernels, sampling and streaming each token). The
+# llama-bench runs the platform fit uses amortize it away, so the hardware model leaves it out on purpose. It is
+# fitted per (platform, phase) from the kept trace steps as the median of (measured - simulated) per unit and
+# clamped at 0 (a model that is already slower than measured gets no overhead). It is only reported here; the
+# policy simulator never adds it (every policy pays it once per step, so it cannot change a ranking).
+SW_OVERHEAD_NOTE = ("llama-server software overhead not in the hardware model (request handling, graph build, "
+                    "kernel launch, sampling/streaming); fitted per platform and phase as the median of "
+                    "(measured - simulated) per unit over kept steps, clamped at 0; reported only, never simulated")
+SW_OVERHEAD_UNIT = {"prefill": "ms per step", "decode": "ms per generated token"}
+OVERHEAD_STEP_COLS = ["sim_prefill_ms_with_overhead", "prefill_err_pct_with_overhead",
+                      "sim_decode_ms_with_overhead", "decode_err_pct_with_overhead"]
+TRACE_CAL_DECIMALS = {"sim_ms": 1, "meas_ms": 1, "sim_tok_s": 2, "meas_tok_s": 2, "err_pct_raw": 2,
                       "err_pct_all_rows": 2, "median_step_err_pct": 2, "mean_abs_step_err_pct": 2,
+                      "sw_overhead_ms": 3, "sim_ms_with_overhead": 1, "err_pct_with_overhead": 2,
+                      "median_step_err_pct_with_overhead": 2, "mean_abs_step_err_pct_with_overhead": 2,
                       "sim_prefill_ms": 3, "sim_decode_ms": 3, "prefill_err_pct": 2, "decode_err_pct": 2,
-                      "prefill_ratio": 3, "decode_ratio": 3}
+                      "prefill_ratio": 3, "decode_ratio": 3,
+                      "sim_prefill_ms_with_overhead": 3, "sim_decode_ms_with_overhead": 3,
+                      "prefill_err_pct_with_overhead": 2, "decode_err_pct_with_overhead": 2}
 
 
 def simulate_cal_steps(trace_paths: list[str | Path]) -> pd.DataFrame:
@@ -206,18 +222,66 @@ def _err_pct(sim: float, meas: float) -> float:
     return (sim - meas) / meas * 100 if meas > 0 else float("nan")
 
 
+def _overhead_units(steps: pd.DataFrame, phase: str) -> pd.Series:
+    """Units the software overhead is charged in: 1 per step for prefill, 1 per decode pass for decode."""
+    return pd.Series(1.0, index=steps.index) if phase == "prefill" else steps["decode_passes"].astype(float)
+
+
+def _measurable(steps: pd.DataFrame, phase: str) -> pd.Series:
+    sim, meas = steps[f"sim_{phase}_ms"], steps[f"meas_{phase}_ms"]
+    return (sim > 0) & meas.notna() & (meas > 0)
+
+
+def fit_sw_overhead(steps: pd.DataFrame) -> dict[tuple[str, str], float]:
+    """{(platform, phase): software overhead in ms per unit} from mark_excluded() output: median of
+    (measured - simulated) / units over kept, measurable steps, clamped at 0. See SW_OVERHEAD_NOTE."""
+    out = {}
+    for platform, g in steps.groupby("platform", sort=False):
+        for ph in PHASES:
+            used = _measurable(g, ph) & ~g["excluded"]
+            units = _overhead_units(g, ph)[used]
+            per_unit = (g.loc[used, f"meas_{ph}_ms"] - g.loc[used, f"sim_{ph}_ms"]) / units
+            out[(platform, ph)] = max(0.0, float(per_unit.median())) if len(per_unit) else 0.0
+    return out
+
+
+def add_sw_overhead(steps: pd.DataFrame,
+                    overhead: dict[tuple[str, str], float] | None = None) -> tuple[pd.DataFrame, dict]:
+    """Add sim_<phase>_ms_with_overhead and <phase>_err_pct_with_overhead to every step (excluded ones too, for
+    inspection). Steps with no simulated work in a phase get no overhead in it. Returns (steps, overhead)."""
+    overhead = fit_sw_overhead(steps) if overhead is None else overhead
+    out = steps.copy()
+    for ph in PHASES:
+        per_unit = out["platform"].map(lambda p: overhead.get((p, ph), 0.0))
+        add = (per_unit * _overhead_units(out, ph)).where(out[f"sim_{ph}_ms"] > 0, 0.0)
+        out[f"sim_{ph}_ms_with_overhead"] = out[f"sim_{ph}_ms"] + add
+        meas = out[f"meas_{ph}_ms"]
+        out[f"{ph}_err_pct_with_overhead"] = ((out[f"sim_{ph}_ms_with_overhead"] - meas) / meas * 100
+                                              ).where(meas > 0)
+    return out, overhead
+
+
 def trace_calibration_table(steps: pd.DataFrame) -> pd.DataFrame:
-    """One row per (platform, phase), from mark_excluded() output. Totals over the steps that are kept and
-    have a measurement (a phase with no simulated work, e.g. a 1-token reply's decode, is left out of that
-    phase). err_pct_all_rows is the same total error with nothing excluded, for comparison."""
+    """One row per (platform, phase), from mark_excluded() output (add_sw_overhead() is applied if its columns
+    are missing). Totals over the steps that are kept and have a measurement (a phase with no simulated work,
+    e.g. a 1-token reply's decode, is left out of that phase).
+    err_pct_raw: the hardware model alone. err_pct_with_overhead: with the fitted software overhead added
+    (sw_overhead_ms per sw_overhead_unit; what it is: sw_overhead). err_pct_all_rows: raw, nothing excluded."""
+    overhead = None
+    if not set(OVERHEAD_STEP_COLS) <= set(steps.columns):
+        steps, overhead = add_sw_overhead(steps)
+    elif "excluded" in steps:
+        overhead = fit_sw_overhead(steps)
     rows = []
     for (trace, platform), g in steps.groupby(["trace", "platform"], sort=False):
         for ph in PHASES:
             sim, meas, toks = g[f"sim_{ph}_ms"], g[f"meas_{ph}_ms"], g[PHASE_TOKENS[ph]]
-            measurable = (sim > 0) & meas.notna() & (meas > 0)
+            sim_oh = g[f"sim_{ph}_ms_with_overhead"]
+            measurable = _measurable(g, ph)
             used = measurable & ~g["excluded"]
             sim_ms, meas_ms, n_tok = sim[used].sum(), meas[used].sum(), toks[used].sum()
             step_err = g.loc[used, f"{ph}_err_pct"]
+            step_err_oh = g.loc[used, f"{ph}_err_pct_with_overhead"]
             rows.append({
                 "platform": platform,
                 "phase": ph,
@@ -232,10 +296,17 @@ def trace_calibration_table(steps: pd.DataFrame) -> pd.DataFrame:
                 "meas_ms": meas_ms,
                 "sim_tok_s": n_tok / sim_ms * 1e3 if sim_ms > 0 else float("nan"),
                 "meas_tok_s": n_tok / meas_ms * 1e3 if meas_ms > 0 else float("nan"),
-                "err_pct": _err_pct(sim_ms, meas_ms),
+                "err_pct_raw": _err_pct(sim_ms, meas_ms),
                 "err_pct_all_rows": _err_pct(sim[measurable].sum(), meas[measurable].sum()),
                 "median_step_err_pct": step_err.median(),
                 "mean_abs_step_err_pct": step_err.abs().mean(),
+                "sw_overhead": SW_OVERHEAD_NOTE,
+                "sw_overhead_unit": SW_OVERHEAD_UNIT[ph],
+                "sw_overhead_ms": overhead.get((platform, ph), 0.0) if overhead else float("nan"),
+                "sim_ms_with_overhead": sim_oh[used].sum(),
+                "err_pct_with_overhead": _err_pct(sim_oh[used].sum(), meas_ms),
+                "median_step_err_pct_with_overhead": step_err_oh.median(),
+                "mean_abs_step_err_pct_with_overhead": step_err_oh.abs().mean(),
             })
     return pd.DataFrame(rows)
 
@@ -246,7 +317,7 @@ def build_trace_calibration_table(trace_paths: list[str | Path], outlier_ratio: 
     out_dir/trace_calibration_steps.csv. Returns (table, steps)."""
     if not trace_paths:
         raise ValueError(f"no trace CSVs given (default location: {TRACE_DIR})")
-    steps = mark_excluded(simulate_cal_steps(trace_paths), outlier_ratio)
+    steps, _ = add_sw_overhead(mark_excluded(simulate_cal_steps(trace_paths), outlier_ratio))
     table = trace_calibration_table(steps)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -288,8 +359,10 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Wrote {len(table)} rows to {RESULTS_DIR / TRACE_CAL_TABLE} and {len(steps)} rows to "
               f"{RESULTS_DIR / TRACE_CAL_STEPS}\n")
         print("Trace calibration, CAL vs measured (err > 0: model too slow):")
-        cols = ["platform", "phase", "n_used", "n_excluded", "sim_ms", "meas_ms", "err_pct", "err_pct_all_rows"]
-        print(table[cols].round(1).to_string(index=False))
+        cols = ["platform", "phase", "n_used", "n_excluded", "sim_ms", "meas_ms", "err_pct_raw", "sw_overhead_ms",
+                "sw_overhead_unit", "err_pct_with_overhead", "err_pct_all_rows"]
+        print(table[cols].round(2).to_string(index=False))
+        print(f"\nsw_overhead: {SW_OVERHEAD_NOTE}")
         dropped = steps[steps["excluded"]]
         print(f"\nExcluded steps ({len(dropped)}):")
         print(dropped[["platform", "task_id", "step", "prefill_tokens", "sim_prefill_ms", "meas_prefill_ms",

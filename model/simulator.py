@@ -20,7 +20,7 @@ Blank constants in constants.py (SIM_GLOBAL, SIM_PLATFORM) must be filled in or
 passed with --set before a policy that needs them will run.
 
 Conventions (shared by M1, M2, M3):
-    R = (first step of task, R_mode == "zero" or the gap policy dropped the KV) ? 0 : cached_tokens
+    R = (first step of task (except CAL, which uses the trace on every step), R_mode == "zero" or the gap policy dropped the KV) ? 0 : cached_tokens
     P_new = max(1, ctx_tokens - R),  T = ctx_tokens - P_new,  S = min(T, S_start)
     prefill chunks n = min(c, P_new - i*c); decode runs max(0, out_tokens - 1) passes of n = 1
     kv_tok_bytes = kv_tok_bytes_f16 * r. Every b_kv_* is compressed KV bytes only (never weights).
@@ -194,7 +194,8 @@ P_GAP_POLICY = "m3"     # M3 tier controller (TierController); P-M3 uses "keep"
 @dataclass(frozen=True)
 class PolicyConfig:
     name: str
-    R_mode: str            # "trace": reuse cached_tokens (B1, P);  "zero": R = 0 every step (B0)
+    R_mode: str            # "trace": reuse cached_tokens, 0 on step 1 (B1, P); "zero": R = 0 every step (B0);
+                           # "trace_all": cached_tokens on every step incl. step 1 (CAL)
     sp_bytes: int          # scratchpad size. 0 for B0, B1, P-M1, CAL
     use_codec: bool        # True: r from the trace's kv_type. False: f16 KV, r = 1 (B0, B1, P-M2)
     gap_policy: str        # key into GAP_POLICIES
@@ -220,7 +221,7 @@ def make_policy(name: str, sp_bytes: int = 0, sw_codec: bool = False, fused_kern
         "P-M1": ("trace", False, True,  P_GAP_POLICY),
         "P-M2": ("trace", True,  False, P_GAP_POLICY),
         "P-M3": ("trace", True,  True,  "keep"),
-        "CAL":  ("trace", False, True,  "keep"),
+        "CAL":  ("trace_all", False, True, "keep"),
     }
     if name not in table:
         raise ValueError(f"Unknown policy '{name}'. Choose from {POLICY_NAMES}")
@@ -467,8 +468,16 @@ def combine_time(t_wc: float, t_attn: float, t_dram_w: float, t_dram_kv: float, 
 ###################################################################################
 def reuse_point(step: int, cached_tokens: int, R_mode: str = "trace", first_of_task: bool = False,
                 dropped: bool = False) -> int:
-    """R: tokens whose KV is reused this step."""
-    if step == 1 or first_of_task or R_mode == "zero" or dropped:
+    """R: tokens whose KV is reused this step.
+    "trace": the trace's cached_tokens, except 0 on a task's first step (each task starts cold: B1, P).
+    "zero": 0 every step (B0).
+    "trace_all": the trace's cached_tokens on every step, step 1 included (CAL only: llama-server keeps the
+    system prompt cached between tasks, so calibration must reuse what the server actually reused)."""
+    if R_mode == "zero" or dropped:
+        return 0
+    if R_mode == "trace_all":
+        return int(cached_tokens)
+    if step == 1 or first_of_task:
         return 0
     return int(cached_tokens)
 
@@ -1091,7 +1100,7 @@ class TraceSimulator:
                     S_start = 0
             dropped = bool(outcome and outcome.drop_kv)
 
-            if self.check and prev_T_end is not None and pol.R_mode == "trace" and int(row.cached_tokens) > prev_T_end:
+            if self.check and prev_T_end is not None and pol.R_mode in ("trace", "trace_all") and int(row.cached_tokens) > prev_T_end:
                 warnings.warn(f"task {task_id} step {row.step}: cached_tokens {row.cached_tokens} > previous "
                               f"ctx_tokens + out_tokens - 1 = {prev_T_end}")
 
