@@ -1,0 +1,13 @@
+platform,predictor,mode,sp_mib,scenario,n_gaps,RETAIN+KEEP,GATE+KEEP,RETAIN+EVICT,GATE+EVICT,GATE+DROP,gap_energy_mJ,evict_exposed_ms,refill_ms,exposed_total_ms
+cpu,EWMA,awake,64.0,e_nominal,79,46,33,0,0,0,26105.7775,0.0,80.9334,80.9334
+cpu,EWMA,pasr,64.0,e_nominal,79,46,33,0,0,0,1830.9978,0.0,80.9334,80.9334
+cpu,oracle,awake,64.0,e_nominal,79,55,24,0,0,0,25754.1175,0.0,65.9726,65.9726
+cpu,oracle,pasr,64.0,e_nominal,79,55,24,0,0,0,1474.5313,0.0,65.9726,65.9726
+igpu,EWMA,awake,64.0,e_nominal,91,23,68,0,0,0,24111.2276,0.0,97.8625,97.8625
+igpu,EWMA,pasr,64.0,e_nominal,91,23,68,0,0,0,956.9902,0.0,97.8625,97.8625
+igpu,oracle,awake,64.0,e_nominal,91,27,64,0,0,0,24007.6045,0.0,91.5632,91.5632
+igpu,oracle,pasr,64.0,e_nominal,91,27,64,0,0,0,850.7254,0.0,91.5632,91.5632
+4060,EWMA,awake,64.0,e_nominal,87,15,72,0,0,0,71633.208,0.0,38.879,38.879
+4060,EWMA,pasr,64.0,e_nominal,87,15,72,0,0,0,1014.389,0.0,38.879,38.879
+4060,oracle,awake,64.0,e_nominal,87,19,68,0,0,0,71599.1506,0.0,36.5723,36.5723
+4060,oracle,pasr,64.0,e_nominal,87,19,68,0,0,0,975.405,0.0,36.5723,36.5723
