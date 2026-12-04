@@ -240,7 +240,7 @@ def e_sram_per_byte(size_bytes: float, scenario: str = "e_nominal") -> float:
 # (SRAM leakage P_leak_per_MB_SRAM is E_CONST["p_leak_sram_per_MB"], scaled by the energy scenario.)
 SIM_GLOBAL = {
     "BW_SRAM": 80e9,             # B/s, scratchpad bandwidth. literature value.
-    "T_codec_tuner": 1.0,        # dimensionless. HW codec throughput T_codec = T_codec_tuner * BW_DRAM / (b_og * r)
+    "T_codec_tuner": 1.0,        # dimensionless. HW codec throughput T_codec = T_codec_tuner * BW_kv / (b_og * r)
                                  # values/s: at 1.0 the codec keeps pace with DRAM delivering compressed KV.
                                  # Tune per trace run with --t-codec-tuner (e.g. to see when the codec caps SRAM BW).
     "E_HW_OVERHEAD": 2.0,        # dimensionless, hardware codec energy overhead. Estimated to be 1.5-2 since 
@@ -315,12 +315,14 @@ def fitted_or(platform: str, name: str, default: float | None) -> float | None:
 
 
 SIM_PLATFORM = {
-    p: {"BW_DRAM": fitted_const(p, "BW_DRAM"),            # B/s, effective DRAM bandwidth (f16 decode fit)
+    p: {"BW_DRAM": fitted_const(p, "BW_DRAM"),            # B/s, weight bandwidth (f16 decode fit, platform_fit.py)
+        # B/s, KV bandwidth. BW_DRAM and BW_kv are fitted together on f16 decode rows, starting from the f16
+        # decode line (platform_fit.py). Falls back to BW_DRAM if platform_constants.csv has no BW_kv row.
+        "BW_kv": fitted_or(p, "BW_kv", fitted_const(p, "BW_DRAM")),
         "compute_rate": fitted_const(p, "compute_rate"),  # FLOP/s, weight matmuls: F_w / compute_rate
-        # FLOP/s, attention over the context: F_attn / attn_rate(n). Prefill rate for passes of > 1 token,
-        # decode rate for 1-token passes (platform_fit.py). Falls back to a pre-split single "attn_rate" row.
-        "attn_rate_prefill": fitted_or(p, "attn_rate_prefill", fitted_const(p, "attn_rate")),
-        "attn_rate_decode": fitted_or(p, "attn_rate_decode", fitted_const(p, "attn_rate")),
+        # FLOP/s, attention over the context: F_attn / attn_rate, one rate for every pass (platform_fit.py).
+        # Falls back to an older attn_rate_prefill row.
+        "attn_rate": fitted_or(p, "attn_rate", fitted_const(p, "attn_rate_prefill")),
         "C_eff": fitted_const(p, "C_eff"),                # ops/s, software codec rate (CPU: q4_0 prefill; GPUs: q4_0 decode)
         "E_SW_OVERHEAD": E_SW_OVERHEAD_BY_PLATFORM[p],    # dimensionless, software codec energy overhead
         # M3 flash save/reload: t = a + B/BW, fitted from the slot save/restore run (platform_fit.py)

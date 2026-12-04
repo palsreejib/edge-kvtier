@@ -77,14 +77,14 @@ class SimParams:
     """Every platform / technology number the simulator uses, resolved for one platform and scenario.
     None = blank in constants.py. Units: B/s, J/byte, FLOP/s, ops/s, values/s, J/FLOP, J/op, W."""
     # memory
-    BW_DRAM: float | None = None
+    BW_DRAM: float | None = None            # B/s, weight traffic (W / intercept of the f16 decode line)
+    BW_kv: float | None = None              # B/s, KV traffic (GPUs: slope of the f16 decode line; CPU: = BW_DRAM)
     BW_SRAM: float | None = None
     e_per_b_moved_DRAM: float | None = None
     e_per_b_moved_SRAM: float | None = None
     # compute
     compute_rate: float | None = None       # FLOP/s for weight matmuls (F_w)
-    attn_rate_prefill: float | None = None  # FLOP/s, attention over the context for passes of > 1 token
-    attn_rate_decode: float | None = None   # FLOP/s, attention over the context for 1-token passes
+    attn_rate: float | None = None          # FLOP/s, attention over the context (F_attn), every pass
     C_eff: float | None = None
     e_per_flop: float | None = None
     # static / leakage power
@@ -94,7 +94,7 @@ class SimParams:
     P_precharge_static_DRAM: float | None = None  # W, whole DRAM (standby + refresh) idle in a gap, awake mode only
     P_leak_per_MB_SRAM: float | None = None
     # codec
-    T_codec_tuner: float | None = None      # HW codec: T_codec = T_codec_tuner * BW_DRAM / (b_og * r)
+    T_codec_tuner: float | None = None      # HW codec: T_codec = T_codec_tuner * BW_kv / (b_og * r)
     E_HW_OVERHEAD: float | None = None
     E_SW_OVERHEAD: float | None = None
     e_bit_op: float | None = None
@@ -154,6 +154,8 @@ def load_params(platform: str, sp_bytes: int = 0, scenario: str = "e_nominal",
         if name not in PARAM_NAMES:
             raise ValueError(f"Unknown constant '{name}'. Settable names: {', '.join(PARAM_NAMES)}")
         vals[name] = float(value)
+    if vals.get("BW_kv") is None:          # no fitted or set KV bandwidth: one DRAM bandwidth (spec: CPU rule)
+        vals["BW_kv"] = vals.get("BW_DRAM")
     unknown = set(vals) - set(PARAM_NAMES)
     if unknown:
         raise ValueError(f"constants.py has simulator constants SimParams does not know: {sorted(unknown)}")
@@ -241,7 +243,7 @@ def required_params(policy: PolicyConfig, uses_codec: bool, holds_kv: bool = Tru
                     uses_m3: bool = False) -> list[str]:
     """Constants this policy actually touches. uses_codec: some step runs with r != 1.
     holds_kv: KV survives tool gaps (any gap policy but drop) -> DRAM retention. uses_m3: TierController."""
-    need = ["BW_DRAM", "e_per_b_moved_DRAM", "compute_rate", "attn_rate_prefill", "attn_rate_decode",
+    need = ["BW_DRAM", "BW_kv", "e_per_b_moved_DRAM", "compute_rate", "attn_rate",
             "e_per_flop", "P_static",
             "P_active_static_DRAM", "P_precharge_static_DRAM", "gap_dram_mode"]
     if holds_kv:
@@ -291,8 +293,9 @@ class M1Chunk:
 
 
 def m1_cost_chunk(T: int, S: int, n: int, M: int, kv_tok_bytes: float, reread_hot_kv: int,
-                  BW_SRAM: float | None, BW_DRAM: float, e_SRAM: float | None, e_DRAM: float) -> M1Chunk:
+                  BW_SRAM: float | None, BW_kv: float, e_SRAM: float | None, e_DRAM: float) -> M1Chunk:
     """KV traffic for one chunk of n new tokens on top of T cached tokens, S of them pinned in SRAM.
+    KV DRAM time uses BW_kv (the KV bandwidth); weight traffic is added by the caller at BW_DRAM.
     The first min(T, M) tokens' KV lives in SRAM; the rest in DRAM. Writes happen before reads.
     BW_SRAM / e_SRAM may be None when M == 0 (no SRAM traffic)."""
     wr_sram_toks = min(n, M - S)
@@ -306,7 +309,7 @@ def m1_cost_chunk(T: int, S: int, n: int, M: int, kv_tok_bytes: float, reread_ho
     b_kv_SRAM = b_kv_rd_SRAM + b_kv_wr_SRAM
     b_kv_DRAM = b_kv_rd_DRAM + b_kv_wr_DRAM
     t_SRAM = b_kv_SRAM / BW_SRAM if b_kv_SRAM > 0 else 0.0
-    t_DRAM = b_kv_DRAM / BW_DRAM if b_kv_DRAM > 0 else 0.0
+    t_DRAM = b_kv_DRAM / BW_kv if b_kv_DRAM > 0 else 0.0
     e_SRAM_moved = b_kv_SRAM * e_SRAM if b_kv_SRAM > 0 else 0.0
     e_DRAM_moved = b_kv_DRAM * e_DRAM if b_kv_DRAM > 0 else 0.0
     return M1Chunk(t_SRAM, t_DRAM, e_SRAM_moved + e_DRAM_moved, b_kv_DRAM, b_kv_SRAM,
@@ -333,11 +336,11 @@ def codec_bypassed(r: float) -> bool:
     return abs(r - 1.0) < 1e-12
 
 
-def codec_throughput(T_codec_tuner: float, BW_DRAM: float, b_og: float, r: float) -> float:
-    """Hardware codec throughput T_codec (values/s) = T_codec_tuner * BW_DRAM / (b_og * r).
+def codec_throughput(T_codec_tuner: float, BW_kv: float, b_og: float, r: float) -> float:
+    """Hardware codec throughput T_codec (values/s) = T_codec_tuner * BW_kv / (b_og * r).
     b_og * r is compressed bytes per value (metadata included), so at T_codec_tuner = 1 the codec
     processes values exactly as fast as DRAM delivers compressed KV."""
-    return T_codec_tuner * BW_DRAM / (b_og * r)
+    return T_codec_tuner * BW_kv / (b_og * r)
 
 
 def encode_ops_per_value(g: int) -> float:
@@ -411,26 +414,49 @@ def m2_cost_chunk(b_kv_rd_SRAM: float, b_kv_rd_DRAM: float, b_kv_wr_SRAM: float,
 ###################################################################################
 #   BASE MODEL (per chunk)
 ###################################################################################
-def attn_rate_for(n: int, attn_rate_prefill: float, attn_rate_decode: float) -> float:
-    """attn_rate(n) = attn_rate_decode if n == 1 else attn_rate_prefill. Any one-token pass uses the decode
-    rate, one-token prefill chunks included (same work as a decode pass); its time keeps the chunk's tag."""
-    return attn_rate_decode if n == 1 else attn_rate_prefill
+@dataclass(frozen=True)
+class BaseChunk:
+    flops: float
+    t_wc: float          # weight matmuls: F_w / compute_rate
+    t_attn: float        # attention over the context: F_attn / attn_rate
+    e_compute: float
+
+    @property
+    def t_compute(self) -> float:
+        return self.t_wc + self.t_attn
 
 
-def base_cost_chunk(model: ModelConfig, T: int, n: int, compute_rate: float, attn_rate_prefill: float,
-                    attn_rate_decode: float, e_flop: float) -> tuple[float, float, float]:
-    """(FLOPs, t_compute, e_compute) for n new tokens on top of T cached.
+def base_cost_chunk(model: ModelConfig, T: int, n: int, compute_rate: float, attn_rate: float,
+                    e_flop: float) -> BaseChunk:
+    """Base model for n new tokens on top of T cached.
     F_w = 2*P*n;  F_attn = n_layers*n_h*4*d_head * sum(L for L = T+1 .. T+n)
-    t_compute = F_w / compute_rate + F_attn / attn_rate(n);  e_compute = (F_w + F_attn) * e_per_flop.
-    attn_rate_prefill == attn_rate_decode reproduces the single-rate model (Checks)."""
+    t_wc = F_w / compute_rate;  t_attn = F_attn / attn_rate;  t_compute = t_wc + t_attn
+    e_compute = (F_w + F_attn) * e_per_flop."""
     f_w, f_attn = weight_flops(model, n), attn_flops(model, n, T)
-    t = f_w / compute_rate + f_attn / attn_rate_for(n, attn_rate_prefill, attn_rate_decode)
-    return f_w + f_attn, t, (f_w + f_attn) * e_flop
+    return BaseChunk(f_w + f_attn, f_w / compute_rate, f_attn / attn_rate, (f_w + f_attn) * e_flop)
 
 
-def combine_time(t_compute: float, t_dram: float, t_sram: float, t_codec: float, sw_codec: bool) -> float:
-    """Chunk time. HW codec overlaps with everything: max(t_compute, t_DRAM, t_SRAM, t_de + t_en).
-    SW codec runs on the compute units: max(t_compute + t_de + t_en, t_DRAM, t_SRAM)."""
+# Platforms whose kernels run one after another (Trace Simulator step 5): the weight matmuls, then attention
+# (KV reads, dequant, attention math), so their times add. Everywhere else the chunk's work overlaps (max).
+SERIAL_COMBINE_PLATFORMS = frozenset({"cpu"})
+
+
+def combine_time(t_wc: float, t_attn: float, t_dram_w: float, t_dram_kv: float, t_sram: float,
+                 t_codec: float, sw_codec: bool, platform: str | None = None) -> float:
+    """Chunk time (Trace Simulator step 5). t_codec = t_de + t_en.
+    Overlapped (iGPU, RTX 4060), t_compute = t_wc + t_attn, t_DRAM = t_DRAM_w + t_DRAM_kv:
+        HW codec: max(t_compute, t_DRAM, t_SRAM, t_codec)
+        SW codec: max(t_compute + t_codec, t_DRAM, t_SRAM)
+    Serial (CPU): t_w = max(t_wc, t_DRAM_w), t_kv = max(t_DRAM_kv, t_SRAM)
+        HW codec: t_w + t_attn + max(t_kv, t_codec)
+        SW codec: t_w + t_attn + t_kv + t_codec
+    platform None is treated as overlapped."""
+    if platform in SERIAL_COMBINE_PLATFORMS:
+        t_w, t_kv = max(t_wc, t_dram_w), max(t_dram_kv, t_sram)
+        if sw_codec:
+            return t_w + t_attn + t_kv + t_codec
+        return t_w + t_attn + max(t_kv, t_codec)
+    t_compute, t_dram = t_wc + t_attn, t_dram_w + t_dram_kv
     if sw_codec:
         return max(t_compute + t_codec, t_dram, t_sram)
     return max(t_compute, t_dram, t_sram, t_codec)
@@ -465,8 +491,11 @@ def scratchpad_tokens(sp_bytes: int, kv_tok_bytes: float) -> int:
 ###################################################################################
 def m1_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int, S_start: int, *,
                  model: ModelConfig, r: float, c: int, sp_bytes: int, fused_kernel: bool,
-                 BW_SRAM: float | None, BW_DRAM: float, e_SRAM: float | None, e_DRAM: float) -> tuple[dict, int]:
-    """M1 on its own for one step, with weight traffic per forward pass. Returns (totals, S_start for next step)."""
+                 BW_SRAM: float | None, BW_DRAM: float, e_SRAM: float | None, e_DRAM: float,
+                 BW_kv: float | None = None) -> tuple[dict, int]:
+    """M1 on its own for one step, with weight traffic per forward pass. Returns (totals, S_start for next step).
+    KV DRAM traffic uses BW_kv (None: BW_DRAM); weights use BW_DRAM."""
+    BW_kv = BW_DRAM if BW_kv is None else BW_kv
     kv_tok = model.kv_tok_bytes_f16 * r
     M = scratchpad_tokens(sp_bytes, kv_tok)
     reread = 0 if fused_kernel else 1
@@ -477,7 +506,7 @@ def m1_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int
     tot = dict.fromkeys(("t_SRAM", "t_DRAM", "energy", "b_DRAM", "b_SRAM", "b_kv_rd_SRAM", "b_kv_rd_DRAM",
                          "b_kv_wr_SRAM", "b_kv_wr_DRAM"), 0.0)
     for n, _tag in step_chunks(P_new, out_tokens, c):
-        ch = m1_cost_chunk(T, S, n, M, kv_tok, reread, BW_SRAM, BW_DRAM, e_SRAM, e_DRAM)
+        ch = m1_cost_chunk(T, S, n, M, kv_tok, reread, BW_SRAM, BW_kv, e_SRAM, e_DRAM)
         tot["t_SRAM"] += ch.t_SRAM
         tot["t_DRAM"] += ch.t_DRAM + model.weights_bytes / BW_DRAM
         tot["energy"] += ch.energy + model.weights_bytes * e_DRAM
@@ -492,16 +521,16 @@ def m1_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int
 
 def m2_step_cost(step: int, ctx_tokens: int, cached_tokens: int, out_tokens: int, *,
                  model: ModelConfig, fmt: KVFormat, c: int, fused_kernel: bool, sw_codec: bool,
-                 C_eff: float | None, T_codec_tuner: float | None, BW_DRAM: float | None,
+                 C_eff: float | None, T_codec_tuner: float | None, BW_kv: float | None,
                  op_energy: dict[str, float], E_overhead: float, platform: str | None = None) -> dict:
     """M2 on its own for one step (no M1: all KV in DRAM).
-    HW codec: T_codec = T_codec_tuner * BW_DRAM / (b_og * r). SW codec: T_codec_tuner, BW_DRAM unused.
+    HW codec: T_codec = T_codec_tuner * BW_kv / (b_og * r). SW codec: T_codec_tuner, BW_kv unused.
     Not quantized (r == 1): the codec is bypassed and every total is zero (M2 rule)."""
     r = fmt.codec_ratio(model.b_og)
     tot = dict.fromkeys(("t_de", "t_en", "e_codec", "b_saved_sram", "b_saved_dram"), 0.0)
     if codec_bypassed(r):
         return tot
-    T_codec = None if sw_codec else codec_throughput(T_codec_tuner, BW_DRAM, model.b_og, r)
+    T_codec = None if sw_codec else codec_throughput(T_codec_tuner, BW_kv, model.b_og, r)
     kv_tok = model.kv_tok_bytes_f16 * r
     reread = 0 if fused_kernel else 1
     R = reuse_point(step, cached_tokens)
@@ -729,8 +758,8 @@ class TierController(GapPolicy):
     @staticmethod
     def _sram_move_time(prm: SimParams, B_sram: float) -> float:
         """Time to move B_sram between SRAM and DRAM; reads and writes overlap, so the slower sets it.
-        Same for the GATE write-back (t_wb) and the refill (t_refill)."""
-        return max(B_sram / prm.BW_DRAM, B_sram / prm.BW_SRAM) if B_sram > 0 else 0.0
+        Same for the GATE write-back (t_wb) and the refill (t_refill). KV traffic: DRAM side at BW_kv."""
+        return max(B_sram / prm.BW_kv, B_sram / prm.BW_SRAM) if B_sram > 0 else 0.0
 
     def _writeback_energy(self, ctx: GapContext, B_sram: float) -> float:
         """GATE now: read the pinned KV out of SRAM, write it to DRAM, plus background power during t_wb."""
@@ -955,13 +984,14 @@ class TraceSimulator:
 
         # 1. M1: KV bytes per level
         m1 = m1_cost_chunk(T, S, n, sf.M, sf.kv_tok_bytes, pol.reread_hot_kv,
-                           prm.BW_SRAM, prm.BW_DRAM, prm.e_per_b_moved_SRAM, prm.e_per_b_moved_DRAM)
-        # 2. weights: streamed from DRAM once per forward pass
-        t_dram = m1.t_DRAM + W / prm.BW_DRAM
+                           prm.BW_SRAM, prm.BW_kv, prm.e_per_b_moved_SRAM, prm.e_per_b_moved_DRAM)
+        # 2. weights: streamed from DRAM once per forward pass (kept apart from M1's KV time for step 5)
+        t_dram_w = W / prm.BW_DRAM
+        t_dram = m1.t_DRAM + t_dram_w        # total DRAM time, reported in t_dram_ms
         e_mem = m1.energy + W * prm.e_per_b_moved_DRAM
         # 3. M2: codec work on M1's byte counts (skipped when r = 1)
         if not codec_bypassed(sf.r):          # r == 1: codec bypassed, no M2 costs (M2 rule)
-            T_codec = None if pol.sw_codec else codec_throughput(prm.T_codec_tuner, prm.BW_DRAM,
+            T_codec = None if pol.sw_codec else codec_throughput(prm.T_codec_tuner, prm.BW_kv,
                                                                   self.model.b_og, sf.r)
             m2 = m2_cost_chunk(m1.b_kv_rd_SRAM, m1.b_kv_rd_DRAM, m1.b_kv_wr_SRAM, m1.b_kv_wr_DRAM,
                                r=sf.r, g=sf.fmt.g, b_og=self.model.b_og, sw_codec=pol.sw_codec,
@@ -971,11 +1001,11 @@ class TraceSimulator:
         else:
             m2 = M2_ZERO
         # 4. base model
-        flops, t_comp, e_comp = base_cost_chunk(self.model, T, n, prm.compute_rate, prm.attn_rate_prefill,
-                                                prm.attn_rate_decode, prm.e_per_flop)
-        # 5. combine
+        bc = base_cost_chunk(self.model, T, n, prm.compute_rate, prm.attn_rate, prm.e_per_flop)
+        flops, t_comp, e_comp = bc.flops, bc.t_compute, bc.e_compute
+        # 5. combine (overlapped on the GPUs, serial on the CPU)
         t_codec = m2.t_de + m2.t_en
-        t = combine_time(t_comp, t_dram, m1.t_SRAM, t_codec, pol.sw_codec)
+        t = combine_time(bc.t_wc, bc.t_attn, t_dram_w, m1.t_DRAM, m1.t_SRAM, t_codec, pol.sw_codec, platform)
         # 6. leakage / static
         e_leak = (sram_leak_power(prm, pol.sp_bytes) + prm.P_active_static_DRAM + prm.P_static) * t
         # 7. chunk energy
@@ -1020,7 +1050,7 @@ class TraceSimulator:
         if refill_toks <= 0:
             return S, z
         b = sf.kv_tok_bytes * refill_toks
-        t = max(b / prm.BW_DRAM, b / prm.BW_SRAM)
+        t = max(b / prm.BW_kv, b / prm.BW_SRAM)
         P_bg = sram_leak_power(prm, self.policy.sp_bytes) + active_background_power(prm)
         e = b * prm.e_per_b_moved_DRAM + b * prm.e_per_b_moved_SRAM + P_bg * t
         return S + refill_toks, {"t": t, "e": e, "b_dram": b, "b_sram": b}
@@ -1300,7 +1330,7 @@ def main(argv: list[str] | None = None) -> None:
                     help="DRAM state in tool gaps: awake (default: P_precharge_static_DRAM for every policy) or pasr "
                          "(idealised partial-array self-refresh: p_ret_DRAM per GB of KV held). Recorded in run_id")
     ap.add_argument("--t-codec-tuner", type=float, default=None,
-                    help="HW codec throughput factor: T_codec = tuner * BW_DRAM / (b_og * r) "
+                    help="HW codec throughput factor: T_codec = tuner * BW_kv / (b_og * r) "
                          "(default: constants.py SIM_GLOBAL, 1.0). Recorded in run_id")
     ap.add_argument("--scenario", default="e_nominal", choices=list(SCENARIOS))
     ap.add_argument("--gap-policy", default=None, help=f"override the gap policy ({', '.join(GAP_POLICIES)})")

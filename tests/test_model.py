@@ -310,36 +310,40 @@ def test_M3_force_DROP_equals_B0_token_counts(tiny_trace):
 #         #         print(label, col, dtype)
 
 ###################################################################################
-#   Two attention rates and the CPU software-codec decode count (spec: Base model, M2, Checks)
+#   Base model, step 5 combine rule and the CPU software-codec decode count (spec: Base model, Trace Simulator
+#   step 5, M2, Checks)
 ###################################################################################
-from model.simulator import (base_cost_chunk, m2_cost_chunk, per_row_decode_values, load_params,
+from model.simulator import (base_cost_chunk, combine_time, m2_cost_chunk, per_row_decode_values, load_params,
                              SW_CODEC_PER_ROW_PLATFORMS)
 from model.model import weight_flops, attn_flops
 
 
 @pytest.mark.parametrize("n,T", [(1, 0), (1, 2048), (512, 0), (512, 8192), (1, 513)])
-def test_equal_attention_rates_reproduce_single_rate(n, T):
-    """Checks: attn_rate_prefill == attn_rate_decode must reproduce the single-rate model exactly."""
+def test_base_model_one_attention_rate(n, T):
+    """t_wc = F_w / compute_rate, t_attn = F_attn / attn_rate (every pass), t_compute = t_wc + t_attn."""
     cr, ar, e = 1e12, 3e11, 1e-12
-    flops, t, en = base_cost_chunk(LLAMA_3B, T, n, cr, ar, ar, e)
+    bc = base_cost_chunk(LLAMA_3B, T, n, cr, ar, e)
     f_w, f_a = weight_flops(LLAMA_3B, n), attn_flops(LLAMA_3B, n, T)
-    assert t == pytest.approx(f_w / cr + f_a / ar, rel=1e-12)
-    assert flops == pytest.approx(f_w + f_a) and en == pytest.approx((f_w + f_a) * e)
+    assert bc.t_wc == pytest.approx(f_w / cr) and bc.t_attn == pytest.approx(f_a / ar)
+    assert bc.t_compute == pytest.approx(f_w / cr + f_a / ar, rel=1e-12)
+    assert bc.flops == pytest.approx(f_w + f_a) and bc.e_compute == pytest.approx((f_w + f_a) * e)
 
 
-def test_attention_rate_picked_by_pass_size():
-    """attn_rate(n) = attn_rate_decode if n == 1 else attn_rate_prefill (one-token prefill chunks included)."""
-    cr, ap, ad = 1e12, 4e11, 2e10
-    _, t1, _ = base_cost_chunk(LLAMA_3B, 1000, 1, cr, ap, ad, 0.0)
-    assert t1 == pytest.approx(weight_flops(LLAMA_3B, 1) / cr + attn_flops(LLAMA_3B, 1, 1000) / ad)
-    _, t2, _ = base_cost_chunk(LLAMA_3B, 1000, 2, cr, ap, ad, 0.0)
-    assert t2 == pytest.approx(weight_flops(LLAMA_3B, 2) / cr + attn_flops(LLAMA_3B, 2, 1000) / ap)
+@pytest.mark.parametrize("sw", [True, False])
+def test_combine_rule_per_platform(sw):
+    """Step 5: overlapped (max) on the iGPU and RTX 4060, serial (sum of phases) on the CPU."""
+    t_wc, t_attn, t_dw, t_dk, t_s, t_c = 1.0, 0.2, 3.0, 0.5, 0.1, 0.7
+    for gpu in ("igpu", "4060"):
+        want = max(t_wc + t_attn + t_c, t_dw + t_dk, t_s) if sw else max(t_wc + t_attn, t_dw + t_dk, t_s, t_c)
+        assert combine_time(t_wc, t_attn, t_dw, t_dk, t_s, t_c, sw, gpu) == pytest.approx(want)
+    want = max(t_wc, t_dw) + t_attn + (max(t_dk, t_s) + t_c if sw else max(max(t_dk, t_s), t_c))
+    assert combine_time(t_wc, t_attn, t_dw, t_dk, t_s, t_c, sw, "cpu") == pytest.approx(want)
 
 
-def test_constants_load_both_attention_rates():
+def test_constants_load_attention_rate_and_bw_kv():
     for p in ("cpu", "igpu", "4060"):
         prm = load_params(p)
-        assert prm.attn_rate_prefill and prm.attn_rate_decode
+        assert prm.attn_rate and prm.BW_kv and prm.BW_DRAM
 
 
 def _m2(platform, sw, n, T, C_eff=1e10):
