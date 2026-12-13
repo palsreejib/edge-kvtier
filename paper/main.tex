@@ -1,4 +1,6 @@
-%% ISCA 2027 submission sample — ACM acmart (sigconf), following ISCA 2025 practice.
+% Colors for figures. See options at https://www.overleaf.com/learn/latex/Using_colors_in_LaTeX
+\PassOptionsToPackage{dvipsnames}{xcolor}
+
 %% \documentclass[sigconf, screen, review]{acmart}
 \documentclass[sigconf, screen]{acmart}
 
@@ -10,6 +12,10 @@
 \acmConference[ECE 544]{Computer Systems Architecture}{Dec 17, 2026}{University of Washington}
 \acmYear{2026}
 \settopmatter{printacmref=false}
+
+% Figure package and library
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, calc}
 
 \begin{document}
 
@@ -42,10 +48,8 @@ Fill me
 
 
 \section{Design}
-Opening paragraph(s)
-
-\subsection{Memory Tier Overview}
-Fill me
+\input{figures/block_diagram}
+Figure~\ref{fig:block-diagram} shows the overall design of our memory tier with the three components M1, M2, and M3.
 
 \subsection{Something Something M1}
 Fill me
