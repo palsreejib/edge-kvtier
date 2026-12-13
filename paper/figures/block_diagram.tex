@@ -1,5 +1,5 @@
 % =====================================================================
-%  Figure: Overall design block diagram (SoC + M1/M2/M3 + DRAM)
+%  Figure: Overall design block diagram (SoC + M1/M2/M3 + DRAM + Flash)
 %  File:   paper/figures/block_diagram.tex
 %
 %  Use in main.tex:   \input{figures/block_diagram}
@@ -27,12 +27,17 @@
 \def\mTwoY{1.70}  \def\mTwoW{1.60}  \def\mTwoH{1.00}   % M2 codec
 \def\mThrY{0.30}  \def\mThrW{2.65}  \def\mThrH{1.00}   % M3 tier controller
 \def\textDrop{0.05}  % how far M1-M3 text sits below centre (clears tag)
-% Off-chip DRAM
-\def\dramX{6.80}  \def\dramY{0.30}  \def\dramW{1.50}  \def\dramH{4.00}
+% Off-chip DRAM (top) and Flash (bottom), sharing the same x and width
+\def\dramX{6.80}  \def\dramW{1.50}
+\def\dramY{1.55}  \def\dramH{2.75}   % DRAM
+\def\flashY{0.30} \def\flashH{0.70}  % Flash (gap to DRAM = \dramY-\flashY-\flashH;
+                                     %  the DRAM<->Flash arrow lives in this gap)
 % Wire routing (x positions of the two vertical wires)
 \def\junctionX{5.10}   % data tap from codec bus up to the scratchpad
 \def\ctrlX{5.42}       % control wire from tier controller up to scratchpad
 \def\crossGap{0.09}    % half-gap where the control wire jumps the data bus
+\def\offchipCtrlX{6.45} % control split point (between SoC edge and DRAM/Flash)
+\def\dramCtrlY{1.95}    % height where the control branch enters DRAM
 
 % ---------------------------------------------------------------------
 % SECTION 2: STYLES  (colours, line weights, arrow tips, fonts)
@@ -47,6 +52,7 @@
 \colorlet{mTwoFill}{Mahogany!18}
 \colorlet{mThrFill}{OliveGreen!25}
 \colorlet{dramFill}{gray!28}
+\colorlet{flashFill}{gray!12}
 \tikzset{
   soc/.style   = {draw, thick, fill=socFill, rounded corners=2pt},
   block/.style = {draw, semithick, rounded corners=2pt, align=center,
@@ -103,6 +109,11 @@
   (dram) at (\dramX,\dramY) {};
 \node[font=\small\bfseries, align=center] at (dram.center) {DRAM};
 
+% Off-chip Flash (below DRAM)
+\node[block, fill=flashFill, minimum width=\dramW cm, minimum height=\flashH cm]
+  (flash) at (\dramX,\flashY) {};
+\node[font=\small\bfseries, align=center] at (flash.center) {Flash};
+
 % ---------------------------------------------------------------------
 % SECTION 5: CONTROL WIRES (dashed)
 % ---------------------------------------------------------------------
@@ -113,8 +124,12 @@
 \path (m2.east) coordinate (busY);   % y-level of the codec<->DRAM bus
 \draw[semithick, densely dashed] (\ctrlX, \mThrY+\mThrH) -- ($(\ctrlX,0 |- busY)+(0,-\crossGap)$);
 \draw[ctrl] ($(\ctrlX,0 |- busY)+(0,\crossGap)$) -- (\ctrlX, \mOneY);
-% Tier controller -> DRAM (KEEP/DROP of DRAM-resident KV)
-\draw[ctrl] (m3.east) -- (m3.east -| dram.west);
+% Tier controller -> Flash (straight across at Flash's mid-height), with a
+% junction at \offchipCtrlX that branches up into DRAM
+\coordinate (ctrlSplit) at (\offchipCtrlX, 0 |- flash.west);
+\draw[ctrl] (m3.east |- flash.west) -- (flash.west);
+\draw[ctrl] (ctrlSplit) |- (\dramX, \dramCtrlY);
+\node[junction] at (ctrlSplit) {};
 
 % ---------------------------------------------------------------------
 % SECTION 6: DATA WIRES (solid, bidirectional KV traffic)
@@ -129,6 +144,8 @@
 \path (m2.east) -- node[wirelabel] {Q4} (tap);
 \draw[datatap] (tap) -- (\junctionX, \mOneY);
 \node[junction] at (tap) {};
+% DRAM <-> Flash (KV eviction to flash / reload, directed by M3)
+\draw[data] (flash.north) -- (dram.south);
 
 % ---------------------------------------------------------------------
 % SECTION 7: LEGEND (below the diagram)
@@ -143,6 +160,6 @@
 \end{tikzpicture}
 \caption{Overall design. The agent-aware memory tier adds an SRAM prefix
 scratchpad (M1), a KV codec (M2), and a tool-gap tier controller (M3)
-between the SoC's compute units and off-chip DRAM.}
+between the SoC's compute units and off-chip DRAM and flash.}
 \label{fig:block-diagram}
 \end{figure}
