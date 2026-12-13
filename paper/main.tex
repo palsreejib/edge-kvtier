@@ -19,7 +19,7 @@
 \renewcommand{\shortauthors}{Sreejib Pal and Jack DeMeulemeester}
 
 \begin{abstract}
-AI agents are a powerful productivity tool typically run on cloud servers. Running them on local devices offers privacy, low latency, offline access, predictable cost, and right-sized models for the task. Edge systems-on-chip (SoCs) treat an agent’s workload, a growing prefix re-read every step and idle time during tool runs, as standard DRAM traffic, wasting energy and bandwidth. We model a memory tier for SoC agent workloads with three components: a scratchpad pinning the KV cache, a hardware codec keeping KV quantized in memory, and a policy that handles the KV cache during tool gaps. We compare against a DRAM prefix-cache baseline using real agent traces with Llama-3.2-3B across three edge platforms, calibrated against measured hardware. Our model predicts the tier removes ~98\% of DRAM’s KV traffic beyond this baseline. With the AI model’s weights dominating traffic at our tested context lengths of up to 2.5k tokens, only ~7\% of total DRAM traffic is cut compared to the baseline. Our model predicts the memory tier runs real agent traces 3–6\% faster and with 2–5.5\% less energy, gains that grow with agent context length.
+AI agents are a powerful productivity tool typically run on cloud servers. Running them on local devices offers privacy, low latency, offline access, predictable cost, and right-sized models for the task. Edge systems-on-chip (SoCs) treat an agent’s workload, a growing prefix re-read every step and idle time during tool runs, as standard DRAM traffic, wasting energy and bandwidth. We model a memory tier for SoC agent workloads with three components: a scratchpad pinning the KV cache, a hardware codec keeping KV quantized in memory, and a policy that handles the KV cache during tool gaps. We compare against a DRAM prefix-cache baseline using real agent traces with Llama-3.2-3B across three edge platforms, calibrated against measured hardware. Our model predicts the tier removes ~98\% of DRAM’s KV traffic beyond this baseline. With the AI model’s weights dominating traffic at our tested context lengths of up to 2.5k tokens, only ~7\% of total DRAM traffic is cut compared to the baseline. Our model predicts the memory tier runs real agent traces 3–6\% faster and with 2–5.5\% less energy. Our project is available at https://github.com/palsreejib/edge-kvtier.
 \end{abstract}
 
 \maketitle
@@ -43,6 +43,9 @@ Fill me
 
 \section{Design}
 Opening paragraph(s)
+
+\subsection{Memory Tier Overview}
+Fill me
 
 \subsection{Something Something M1}
 Fill me
