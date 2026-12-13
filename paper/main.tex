@@ -19,233 +19,90 @@
 \renewcommand{\shortauthors}{Sreejib Pal and Jack DeMeulemeester}
 
 \begin{abstract}
-This document is intended to serve as a sample for submissions to the
-54th IEEE/ACM International Symposium on Computer Architecture (ISCA),
-June 5--9, 2027 in Atlanta, Georgia, USA. This document provides
-guidelines that authors should follow when submitting papers to the
-conference. This format is derived from the ACM conference template
-\texttt{sample-sigconf.tex} with \texttt{acmart.cls} with the objective
-of keeping the submission similar to the final version, i.e., the
-\texttt{sample-sigconf.tex} template with \texttt{acmart.cls} will also
-be used for the camera-ready version.
+AI agents are a powerful productivity tool typically run on cloud servers. Running them on local devices offers privacy, low latency, offline access, predictable cost, and right-sized models for the task. Edge systems-on-chip (SoCs) treat an agent’s workload, a growing prefix re-read every step and idle time during tool runs, as standard DRAM traffic, wasting energy and bandwidth. We model a memory tier for SoC agent workloads with three components: a scratchpad pinning the KV cache, a hardware codec keeping KV quantized in memory, and a policy that handles the KV cache during tool gaps. We compare against a DRAM prefix-cache baseline using real agent traces with Llama-3.2-3B across three edge platforms, calibrated against measured hardware. Our model predicts the tier removes ~98\% of DRAM’s KV traffic beyond this baseline. With the AI model’s weights dominating traffic at our tested context lengths of up to 2.5k tokens, only ~7\% of total DRAM traffic is cut compared to the baseline. Our model predicts the memory tier runs real agent traces 3–6\% faster and with 2–5.5\% less energy, gains that grow with agent context length.
 \end{abstract}
 
 \maketitle
 
+
 \section{Introduction}
+Fill me
 
-This document provides instructions for submitting papers to ISCA
-2027. In an effort to respect the efforts of reviewers and in the
-interest of fairness to all prospective authors, we request that all
-submissions to ISCA 2027 follow the formatting and submission rules
-detailed below. Submissions that violate these instructions may not be
-reviewed, at the discretion of the program chairs, in order to
-maintain a review process that is fair to all potential authors. This
-document is itself formatted using the ISCA 2027 submission format. The
-content of this document mirrors that of the submission instructions
-that appear on the conference website. All questions regarding paper
-formatting and submission should be directed to the Program Chair (Yuan Xie).
 
-\subsection{Format Highlights}
+\section{Background}
 
-Here are the format highlights in a nutshell:
-\begin{itemize}
-\item Paper must be submitted in printable PDF format.
-\item Paper need to be prepared using ACM conference template.
-\item Papers must be at most 11 pages (not including references) in a
-  two-column format.
-\item No page limit for references.
-\item Each reference must specify {\em all} authors, i.e., no {\em et al.}
-\end{itemize}
+\subsection{Something Something LLM basics}
+Fill me
 
-\subsection{Paper Evaluation Objectives}
-The committee will make every effort to judge each submitted paper on
-its own merits. There will be no target acceptance rate. We expect to
-accept a wide range of papers with appropriate expectations for
-evaluation --- while papers that build on significant past work with
-strong evaluations are valuable, papers that open new areas with less
-rigorous evaluation are equally welcome and especially encouraged. We
-also acknowledge the wide range of evaluation methodologies in ISCA including
-modeling, simulation, prototyping, experimental implementation, real
-product evaluation, etc.
+\subsection{Something Something Agent Loop}
+Fill me
 
-\section{Paper Preparation Instructions}
+\subsection{Something Something Today's approach}
+Fill me
 
-\subsection{Paper Formatting}
-Papers must be submitted in printable PDF format and should contain a
-{\em maximum of 11 pages} of single-spaced two-column text, {\bf not
-  including references}.  You may include any number of pages for
-references, but see below for more instructions.  If you are using
-\LaTeX~\cite{lamport94} to typeset your paper, then we suggest that
-you use the ACM template used to prepare this document, which you can find
-on the ISCA 2027 website. ACM also has a template for Microsoft Word.
-Please ensure that you include page numbers with your submission. This
-makes it easier for the reviewers to refer to different parts of your
-paper when they provide comments. One way to do that is to add
-\verb|\settopmatter{printfolios=true}| before \verb|\begin{document}|.
-Please ensure that your submission has a banner at the top of the title
-page, similar to this document, which contains the submission number and
-the notice of confidentiality. Remember to replace `NaN' with your
-submission number. Please set the document class as review
-(\verb|\documentclass[sigconf, screen, review]{acmart}|).
 
-\subsection{Content}
-Reviewing will be {\em double blind} (no author list); therefore,
-please do not include any author names on any submitted documents
-except in the space provided on the submission form.  You must also
-ensure that the metadata included in the PDF does not give away the
-authors. If you are improving upon your prior work, refer to your
-prior work in the third person and include a full citation for the
-work in the bibliography.  For example, if you are building on {\em
-  your own} prior work in the
-papers~\cite{nicepaper1,nicepaper2,nicepaper3}, you would say
-something like: ``While the authors of~\cite{nicepaper1,nicepaper2,nicepaper3} did X,
-Y, and Z, this paper additionally does W, and is therefore much
-better."  Do NOT omit or anonymize references for blind review.  There
-is one exception to this for your own prior work that appeared in IEEE
-CAL, arXiv, workshops without archived proceedings, etc.\ as
-discussed later in this document.
+\section{Design}
+Opening paragraph(s)
 
-\noindent\textbf{Figures and Tables:} Ensure that the figures and
-tables are legible.  Please also ensure that you refer to your figures
-in the main text.  Many reviewers print the papers in
-gray-scale. Therefore, if you use colors for your figures, ensure that
-the different colors are highly distinguishable in gray-scale.
+\subsection{Something Something M1}
+Fill me
 
-\noindent\textbf{References:}  There is no length limit for
-references. {\em Each reference must explicitly list all authors of
-  the paper.  Papers not meeting this requirement will be rejected.}
-Since there is no length limit for the number of pages
-used for references, there is no need to save space here.
+\subsection{Something Something M2}
+Fill me
 
-\section{Paper Submission Instructions}
+\subsection{Something Something M3}
+Fill me
 
-\subsection{Guidelines for Determining Authorship}
-IEEE/ACM guidelines dictate that authorship should be based on a {\em
-  substantial intellectual contribution}. It is assumed that all
-authors have had a significant role in the creation of an article that
-bears their names. In particular, the authorship credit must be
-reserved only for individuals who have met each of the following
-conditions:
 
-\begin{enumerate}
-\item Made a significant intellectual contribution to the theoretical
-  development, system or experimental design, prototype development,
-  and/or the analysis and interpretation of data associated with the
-  work contained in the article;
+\section{Evaluation Methodology}
 
-\item Contributed to drafting the article or reviewing and/or revising
-  it for intellectual content; and
+\subsection{Something Something Implementation (analytical model)}
+Fill me
 
-\item Approved the final version of the article as accepted for publication, including references.
-\end{enumerate}
+\subsection{Something Something Configurations, Baselines and Metrics}
+Fill me
 
-A detailed description of the IEEE and ACM authorship guidelines and
-responsibilities is available online.\footnote{\url{https://www.ieee.org/publications/rights/section-821.html}\\
-\url{https://www.acm.org/publications/policies/new-acm-policy-on-authorship}} Per
-these guidelines, it is not acceptable to award {\em honorary}
-authorship or {\em gift} authorship. Please keep these guidelines in
-mind while determining the author list of your paper.
+\subsection{Something Something Benchmarks}
+Fill me
 
-\subsection{Declaring Authors}
-Updated policies regarding expected reviewer service for authors mean
-that authorship cannot be changed after abstract registration and paper
-titles must be finalized at the paper registration time. We hope this
-will reduce abuse of the abstract registration process to register
-ghost/placeholder papers.
+\subsection{Something Something Agent Trace and Trace Simulation}
+Fill me
 
-\subsection{Areas and Topics}
-Authors should indicate specific topics covered by the paper on the
-submission page. If you are unsure whether your paper falls within the
-scope of ISCA, please check with the Program Chair (Yuan Xie) --- ISCA is a broad,
-multidisciplinary conference and encourages new topics.
+\subsection{Something Something Model Calibration and Validation}
+Fill me
 
-\subsection{Declaring Conflicts of Interest}
 
-Authors must register all their conflicts on the paper submission
-site. Conflicts are needed to ensure appropriate assignment of
-reviewers. If a paper is found to have an undeclared conflict that
-causes a problem OR if a paper is found to declare false conflicts in
-order to abuse or `game' the review system, the paper may be rejected.
+\section{Evaluation Results}
 
-Please declare a conflict of interest with the following people for any author of your paper.
-A conflict occurs in the following cases:
-\begin{enumerate}
-\item Between advisor and advisee forever.
-\item Between family members forever.
-\item Between people who have collaborated in the last 5 years. This
-  collaboration can consist of a joint research or development
-  project, a joint paper, or when there is direct funding from the
-  potential reviewer (as opposed to company funding) to an author of
-  the paper. Co-participation in professional activities, such as
-  tutorials or studies, is not cause for conflict. When in doubt, the
-  author should check with the Program Chair (Yuan Xie).
-\item Between people from same institution or who were in the same
-  institution in the last 5 years.
-\item Between people whose relationship prevents the reviewer from
-  being objective in his/her assessment.
-\end{enumerate}
+\subsection{Something Something Overall Performance}
+Fill me
 
-`Service' collaborations, such as co-authoring a report for a
-professional organization, serving on a program committee, or
-co-presenting tutorials, do not themselves create a conflict of
-interest. Co-authoring a paper that is a compendium of various
-projects with no true collaboration among the projects does not
-constitute a conflict among the authors of the different projects. On
-the other hand, there may be others not covered by the above with whom
-you believe a COI exists, for example, an ongoing collaboration which
-has not yet resulted in the creation of a paper or proposal. Please
-report such COIs; however, you may be asked to justify them. Please be
-reasonable. For example, you cannot declare a COI with a reviewer just
-because that reviewer works on topics similar to or related to those
-in your paper.  The Program Chairs may contact co-authors to explain a COI
-whose origin is unclear.
+\subsection{Something Something Ablation Studies}
+Fill me
 
-Most reviews will be solicited among the members of the PC and the ERC, but other
-members from the community may also write reviews. Please declare all
-your conflicts (not just restricted to the PC and ERC) on the
-submission form. When in doubt, contact the Program Chair (Yuan Xie).
+\subsection{Something Something Design Space Analysis}
+Fill me
 
-\subsection{Concurrent Submissions and Workshops}
-By submitting a manuscript to ISCA 2027, the authors guarantee that
-the manuscript has not been previously published or accepted for
-publication in a substantially similar form in any conference,
-journal, or the archived proceedings of a workshop (e.g., in the
-ACM/IEEE digital libraries) --- see exceptions below. The authors also
-guarantee that no paper that contains significant overlap with the
-contributions of the submitted paper will be under review for any
-other conference or journal or an archived proceedings of a workshop
-during the ISCA 2027 review period. Violation of any of these
-conditions will lead to rejection.
+\subsection{Something Something Sensitivity Analysis}
+Fill me
 
-The only exceptions to the above rules are for the authors' own papers
-in (1) workshops without archived proceedings such as in the ACM/IEEE
-digital libraries (or where the authors chose not to have their paper
-appear in the archived proceedings), or (2) venues such as IEEE CAL or
-arXiv where there is an explicit policy that such publication does not
-preclude longer conference submissions.  In all such cases, the
-submitted manuscript may ignore the above work to preserve author
-anonymity. This information must, however, be provided on the
-submission form --- the Program Chairs will make this information available
-to reviewers if it becomes necessary to ensure a fair review.
 
-In addition, it is important to note that ACM/IEEE prohibit authors from
-reusing their own text or figures without attribution; doing otherwise either
-violates rules regarding plagiarism or anonymity. This applies to published
-works as well as those exempt from citation as mentioned previously. If you
-have already put your manuscript on arXiv, in the interest of double blind
-review, use a different title for the version you submit to ISCA and be aware
-of these rules regarding reuse of text. As always, if you are in doubt, it is
-best to contact the Program Chair (Yuan Xie).
+\section{Related Works}
+3-5 paragraphs here, follow outline details. Ask claude for summary of papers we read to get idea of what to put, make sure you actually know the papers a little or quickly skim them before including here.
 
-Finally, the ACM/IEEE Plagiarism Policies\footnote{\url{http://www.acm.org/publications/policies/plagiarism_policy}\\
-\url{https://www.ieee.org/publications_standards/publications/rights/plagiarism_FAQ.html}}
-cover a range of ethical issues concerning the misrepresentation of
-other works or one's own work.
 
-\begin{acks}
-This document is derived from previous conferences, in particular ISCA 2025.
-\end{acks}
+\section{Limitations}
+
+\subsection{Something Something Assumptions}
+Fill me
+
+\subsection{Something Something Discussion}
+Fill me
+
+
+
+\section{Conclusion}
+1 paragraph that is like a short, past-tense abstract, write at end.
 
 \bibliographystyle{ACM-Reference-Format}
 \bibliography{refs}
