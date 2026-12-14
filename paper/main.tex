@@ -122,11 +122,79 @@ Fill me
 \subsection{Something Something Configurations, Baselines and Metrics}
 Fill me
 
-\subsection{Something Something Benchmarks}
-Fill me
+\subsection{Benchmarks}
+\label{sec:bench}
+We measured every platform constant in our model on one laptop, summarized in Table~\ref{tab:platform}. It has an Intel Core Ultra 9 185H (Meteor Lake-H)~\cite{lam2024meteorlake}, whose CPU cores and integrated Arc GPU share 16\,GB of dual-channel DDR5-5600 (89.6\,GB/s peak)~\cite{jedec2020ddr5, advantech_ddr5}, and an NVIDIA RTX 4060 Laptop GPU with its own 8\,GB of GDDR6~\cite{samsung_gddr6}. We treat the three as separate platforms. The iGPU, which shares DRAM with the rest of the chip, is the closest stand-in for an edge SoC and is our primary target. The RTX 4060 serves as a memory-bound reference with far more bandwidth, and the CPU as a compute-bound counter-example. All runs use llama.cpp~\cite{llamacpp} build b11889 with flash attention enabled, the CPU backend with 16 threads, and the Vulkan backend with every layer offloaded for both GPUs. The model is Llama-3.2-3B-Instruct quantized to Q4\_K\_M~\cite{meta2024llama32, bartowski_llama32_gguf}. We ran on AC power in the highest performance mode with background applications closed, and each configuration was repeated three times.
 
-\subsection{Something Something Agent Trace and Trace Simulation}
-Fill me
+We used \texttt{llama-bench} for two tests: \texttt{pp512}, which times prefill of 512 tokens in one batch, and \texttt{tg64}, which times decode of 64 tokens one at a time. To mimic an agent that already holds context, we first filled the KV cache to a depth of 0, 2{,}048, 4{,}096 or 8{,}192 tokens and timed each test on top of it. We repeated the sweep with FP16, Q8\_0 and Q4\_0 KV caches. A thread sweep from 4 to 16 threads chose the CPU setting, and a second set of CPU runs in December added prefill at depth, which the first sweep had not covered. We work in time per token rather than tokens per second, because time components add and rates do not. Each decode rate converts to an effective bandwidth by multiplying it by the 2.01\,GB of weights read per token. As a sanity check, any run implying more bandwidth than the device can deliver must have run on the wrong device; this check caught one mislabeled run, which we discarded.
+
+\begin{table}[t]
+\caption{Measured platforms (llama.cpp b11889, Llama-3.2-3B Q4\_K\_M, FP16 KV). Effective bandwidth is decode rate at depth 0 times the 2.01\,GB of weights.}
+\label{tab:platform}
+\centering
+\small
+\begin{tabular}{lrrrr}
+\toprule
+Platform & Eff. BW & Decode $d{=}0$ & Decode $d{=}8$k & Slowdown \\
+ & (GB/s) & (tok/s) & (tok/s) & \\
+\midrule
+CPU (16 thr.)  & 48.6  & 24.2  & 8.6  & 2.8$\times$ \\
+iGPU (Arc)     & 44.2  & 22.0  & 13.2 & 1.7$\times$ \\
+RTX 4060       & 211.2 & 105.0 & 73.2 & 1.4$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:platform} shows that context is expensive on every platform: at 8k tokens, decode is 1.4--2.8$\times$ slower than with an empty cache. If decode were purely memory-bound, Equation~\ref{eq:decode} would predict a 1.47$\times$ slowdown everywhere, since each token would read 2.95\,GB instead of 2.01\,GB. The RTX 4060 matches this closely, reaching 211\,GB/s, or $\sim$82\% of its GDDR6's rated bandwidth. The iGPU slows somewhat more than bandwidth alone predicts, and the CPU much more, because on the CPU the cost of context is mostly attention compute rather than memory traffic. These measurements are why we target the iGPU: it is the platform where KV reads share the SoC's DRAM and are still mostly limited by memory.
+
+M3 also needs the cost of moving KV to and from flash. We measured it with \texttt{llama-server}'s slot save and restore, which writes a slot's KV cache to the laptop's NVMe SSD and reads it back, at 1k to 16k tokens of Q4\_0 KV. Fitting $t = a + B/BW$ to the results gives a fixed write latency of 12\,ms, 0.97\,GB/s for writes and 2.0\,GB/s for reads. These rates come from llama.cpp's software path and are far below the drive's rated $\sim$7\,GB/s~\cite{micron3500}, which makes our EVICT estimates conservative. Section~\ref{sec:calib} describes how the benchmark results are fitted into the per-platform constants of our model.
+
+\subsection{Agent Traces and Trace Simulation}
+\label{sec:traces}
+Synthetic depth sweeps cannot show how an agent's context grows, how much of it is reused, or how long the tool gaps last. We therefore wrote a ReAct harness, shown in Figure~\ref{fig:harness}, that runs real tasks against \texttt{llama-server} and records one row per agent step. It gives the model two tools over live Wikipedia: \texttt{search}, which returns the first three sentences of a page (or up to five similar titles if no page matches), and \texttt{lookup}, which returns the next sentence containing a keyword in the current page. The workload is ten multi-hop questions from HotpotQA~\cite{yang2018hotpotqa}, each of which needs several chained searches. Each step is one request that generates at most 256 tokens and stops at the string \texttt{Observation:}, so the model can never write a tool's result itself. A task ends at a final answer, an unparseable step, or a cap of 16 steps.
+
+Three choices keep the traces faithful to the memory behavior we want to model. First, the prompt is append-only: after the first step the harness only appends the model's exact output and each observation, never re-rendering the prompt, so the cached prefix is never broken by re-tokenization. Second, every request goes to the same server slot with prompt caching on, so each step reuses the previous step's KV cache; this is the software prefix caching that our baseline B1 models. Third, decoding is deterministic (temperature 0, fixed seed). For each step the trace records the context size, the tokens reused from the cache and prefilled, the tokens generated, llama-server's measured prefill and decode times, the tool called, and the tool gap, measured from the response arriving to the next request being sent. We ran the harness on all three platforms with a Q4\_0 KV cache; the CPU trace was re-run after the first attempt was found to have run on the RTX 4060.
+
+Figure will go here!
+
+\begin{table}[t]
+\caption{Recorded agent traces (10 HotpotQA tasks per platform, Q4\_0 KV).}
+\label{tab:traces}
+\centering
+\small
+\begin{tabular}{lrrr}
+\toprule
+ & iGPU & RTX 4060 & CPU \\
+\midrule
+Agent steps                  & 101   & 97    & 109   \\
+Tasks reaching 16-step cap   & 5     & 4     & 6     \\
+Correct answers              & 1     & 0     & 0     \\
+Context at step 1 (tokens)   & 805   & 805   & 805   \\
+Max.\ context (tokens)       & 2{,}507 & 2{,}078 & 2{,}241 \\
+Mean prefilled / generated per step & 63 / 40 & 60 / 33 & 60 / 34 \\
+Median / max.\ tool gap (s)  & 0.43 / 5.29 & 0.52 / 1.07 & 0.54 / 3.62 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:traces} summarizes the traces. Although decoding is deterministic, the backends' numerics differ enough that the three runs diverge after their first steps, so we simulate each platform on its own trace. A 3B model is a weak multi-hop agent: only one of thirty task runs reached the correct answer, and 4--6 tasks per platform used all 16 steps. We still consider the traces valid memory workloads, since what the simulator consumes is the shape of the loop (context growth, reuse and gap lengths), not whether the answer was right. Failed tasks are, if anything, the longer ones, so they stress the KV cache more. Figure~\ref{fig:timepies} shows where the measured time went. Decode dominates on the CPU and iGPU, and tool gaps take 13--39\% of each run, which is the idle time M3 works with.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/time_pies.png}
+\caption{Measured split of each platform's agent run into decode, prefill and tool gaps, summed over all steps of its trace.}
+\label{fig:timepies}
+\end{figure*}
+
+The simulator replays a trace one row at a time under a chosen policy (Section~\ref{sec:configs}). For step $k$ it first sets the number of reused tokens,
+\begin{equation}
+  R_k =
+  \begin{cases}
+    0 & \text{first step, policy B0, or KV dropped by M3}\\
+    \texttt{cached\_tokens}_k & \text{otherwise,}
+  \end{cases}
+\end{equation}
+then prefills $P_{new} = \max(1,\ \texttt{ctx\_tokens}_k - R_k)$ tokens on top of $T = \texttt{ctx\_tokens}_k - P_{new}$ cached tokens. Prefill runs in chunks of $c = 512$ tokens, matching llama.cpp's micro-batch, and decode runs $\texttt{out\_tokens}_k - 1$ single-token passes, since the first generated token comes out of prefill. For each chunk the simulator calls M1 for the bytes read and written at each memory level, adds the weight traffic, calls M2 for the codec cost, adds the model's compute, and combines them into a time and an energy as described in Section~\ref{sec:impl}. After each step except the last of a task, it asks M3 for a gap decision and charges it with the actual gap when the next step is costed. Because the token counts come from the trace, every policy processes the same agent behavior, and differences between policies come only from where the KV lives and in what format.
 
 \subsection{Something Something Model Calibration and Validation}
 Fill me
@@ -134,8 +202,53 @@ Fill me
 
 \section{Evaluation Results}
 
-\subsection{Something Something Overall Performance}
-Fill me
+\subsection{Overall Performance}
+\label{sec:res-overall}
+Table~\ref{tab:overall} compares the naive baseline B0, the prefix-cache baseline B1 and our full tier P on all three traces, using a 64\,MiB scratchpad, the hardware codec, nominal energy constants, and DRAM awake during tool gaps. Figure~\ref{fig:traffic} breaks down the iGPU case. The largest single gain in the table comes from prefix caching itself: B0 re-prefills every step's full context, so it processes $\sim$10--11$\times$ more prefill tokens than B1, runs 1.7--4.4$\times$ longer, and has a time to first token (TTFT) 9--11$\times$ higher. Every result below is relative to B1, which already has this gain.
+
+\begin{table}[t]
+\caption{Overall results per trace (64\,MiB scratchpad, hardware codec, nominal energy, DRAM awake in gaps). Percentages are relative to B1.}
+\label{tab:overall}
+\centering
+\small
+\begin{tabular}{llrrrrr}
+\toprule
+ & & Time & Energy & DRAM & KV DRAM & Avg.\ TTFT \\
+ & & (s) & (J) & (GiB) & (GiB) & (ms) \\
+\midrule
+\multirow{3}{*}{iGPU}
+ & B0 & 681.7 & 4{,}362 & 8{,}603 & 667.2 & 4{,}773 \\
+ & B1 & 246.3 & 1{,}803 & 8{,}191 & 646.4 & 461.5 \\
+ & P  & 224.4 & 1{,}671 & 7{,}554 & 10.0  & 462.2 \\
+ &    & \footnotesize{$-$8.9\%} & \footnotesize{$-$7.3\%} & \footnotesize{$-$7.8\%} & \footnotesize{$-$98.5\%} & \\
+\midrule
+\multirow{3}{*}{4060}
+ & B0 & 56.5 & 1{,}469 & 6{,}836 & 470.1 & 257.3 \\
+ & B1 & 34.2 & 940.8   & 6{,}468 & 452.7 & 27.3 \\
+ & P  & 32.1 & 890.5   & 6{,}021 & 5.8   & 27.3 \\
+ &    & \footnotesize{$-$6.1\%} & \footnotesize{$-$5.3\%} & \footnotesize{$-$6.9\%} & \footnotesize{$-$98.7\%} & \\
+\midrule
+\multirow{3}{*}{CPU}
+ & B0 & 1{,}221.7 & 7{,}053 & 8{,}026 & 590.8 & 9{,}504 \\
+ & B1 & 278.9 & 1{,}929 & 7{,}572 & 567.9 & 855.6 \\
+ & P  & 251.8 & 1{,}777 & 7{,}010 & 5.0   & 849.4 \\
+ &    & \footnotesize{$-$9.7\%} & \footnotesize{$-$7.9\%} & \footnotesize{$-$7.4\%} & \footnotesize{$-$99.1\%} & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/traffic_bars_igpu.png}
+\caption{iGPU trace: total DRAM traffic split into weights and KV, KV DRAM traffic alone, total time and total energy for the baselines, P and its ablations.}
+\label{fig:traffic}
+\end{figure*}
+
+\textbf{Traffic.} The tier does what it was designed to do with the KV cache: P removes 98.5--99.1\% of B1's KV traffic to DRAM. With M2 compressing the KV to 0.28$\times$ its FP16 size, a 64\,MiB scratchpad holds $\sim$2{,}080 tokens, nearly the whole context of our traces (Table~\ref{tab:traces}), so almost every KV read is served on chip. Total DRAM traffic, however, falls by only 6.9--7.8\%. At these context lengths the model's weights make up 92--93\% of B1's DRAM traffic, because every decode pass streams all 2.01\,GB of them, and the tier does not touch weight traffic.
+
+\textbf{Latency.} P shortens the runs by 6.1--9.7\%, and all of the gain is in decode. Prefill time is essentially unchanged (46.6\,s for both B1 and P on the iGPU), because prefill is limited by compute, not by the KV bytes it reads. As a result, P does not improve TTFT: the average stays within 1\,ms of B1 on the iGPU and RTX 4060 and improves by only 0.7\% on the CPU. On the iGPU, P's TTFT is 0.7\,ms higher than B1's because of the scratchpad refills after M3 gates it (Section~\ref{sec:res-ablation}). Decode, which takes 81\% of B1's simulated time on the iGPU, falls from 199.7\,s to 177.8\,s.
+
+\textbf{Energy.} P uses 5.3--7.9\% less energy than B1. These savings are smaller than the traffic savings because, in our model, most of the energy is not spent moving data. Chip static power and DRAM background power make up 54\% of B1's energy on the RTX 4060 and 73--78\% on the iGPU and CPU. As a result, most of P's saving comes from finishing sooner: on the iGPU, the background energy saved by the shorter run accounts for 118\,J of the 151\,J gross reduction, cutting DRAM traffic saves 34\,J, and the scratchpad's leakage gives back 17\,J (Figure~\ref{fig:waterfall}). Section~\ref{sec:res-ablation} shows which mechanisms these savings come from.
 
 \subsection{Something Something Ablation Studies}
 Fill me
