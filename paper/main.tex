@@ -21,27 +21,60 @@
 
 \title{An Agent-Aware Memory Tier for Edge SoCs}
 
-\author{Sreejib Pal and Jack DeMeulemeester}
+\author{Sreejib Pal}
+\affiliation{%
+  \institution{University of Washington}
+  \department{Department of Electrical and Computer Engineering}
+  \city{Seattle}
+  \state{Washington}
+  \country{USA}
+}
+
+\author{Jack DeMeulemeester}
+\affiliation{%
+  \institution{University of Washington}
+  \department{Department of Electrical and Computer Engineering}
+  \city{Seattle}
+  \state{Washington}
+  \country{USA}
+}
 \renewcommand{\shortauthors}{Sreejib Pal and Jack DeMeulemeester}
 
 \begin{abstract}
-AI agents are a powerful productivity tool typically run on cloud servers. Running them on local devices offers privacy, low latency, offline access, predictable cost, and right-sized models for the task. Edge systems-on-chip (SoCs) treat an agent’s workload, a growing prefix re-read every step and idle time during tool runs, as standard DRAM traffic, wasting energy and bandwidth. We model a memory tier for SoC agent workloads with three components: a scratchpad pinning the KV cache, a hardware codec keeping KV quantized in memory, and a policy that handles the KV cache during tool gaps. We compare against a DRAM prefix-cache baseline using real agent traces with Llama-3.2-3B across three edge platforms, calibrated against measured hardware. Our model predicts the tier removes $\sim$98\% of DRAM’s KV traffic beyond this baseline. With the AI model’s weights dominating traffic at our tested context lengths of up to 2.5k tokens, only $\sim$7\% of total DRAM traffic is cut compared to the baseline. Our model predicts the memory tier runs real agent traces 3–6\% faster and with 2–5.5\% less energy. Our project is available at https://github.com/palsreejib/edge-kvtier.
+AI agents are a powerful productivity tool typically run on cloud servers. Running them on local devices offers privacy, low latency, offline access, predictable cost, and right-sized models for the task. Edge systems-on-chip (SoCs) treat an agent’s workload, a growing prefix re-read every step and idle time during tool runs, as standard DRAM traffic, wasting energy and bandwidth. We model a memory tier for SoC agent workloads with three components: a scratchpad pinning the KV cache, a hardware codec keeping KV quantized in memory, and a policy that handles the KV cache during tool gaps. We compare against a DRAM prefix-cache baseline using real agent traces with Llama-3.2-3B across three edge platforms, calibrated against measured hardware. Our model predicts the tier removes $\sim$98\% of DRAM’s KV traffic beyond this baseline. With the AI model’s weights dominating traffic at our tested context lengths of up to 2.5k tokens, only $\sim$7\% of total DRAM traffic is cut compared to the baseline. Our model predicts the memory tier runs real agent traces 3–6\% faster and with 2–5.5\% less energy. Our project is available at \url{https://github.com/palsreejib/edge-kvtier}.
 \end{abstract}
 
 \maketitle
 
 
 \section{Introduction}
-Fill me
 
 
 \section{Background}
 
-\subsection{Something Something LLM basics}
-Fill me
+\subsection{LLM Inference on Edge Hardware}
+\label{sec:bg-llm}
+A decoder-only LLM produces text in two phases. In \emph{prefill}, the model processes every token of the prompt in one batch, so each weight read from memory is reused across many tokens, and the phase is usually compute-bound. In \emph{decode}, the model generates one token at a time, and each generated token needs a full pass over the weights. Decode therefore does very little arithmetic per byte moved and is usually limited by memory bandwidth~\cite{williams2009roofline, taherin2026hydra}. To avoid recomputing attention over the whole context for every new token, the model stores the key and value vectors of every past token in the \emph{KV cache} and reads them back on every pass. For a model with $L$ layers, $H_{kv}$ KV heads of dimension $d_{head}$, and $b$ bytes per value, each token adds
+\begin{equation}
+  b_{KV} = 2 \cdot L \cdot H_{kv} \cdot d_{head} \cdot b
+  \label{eq:kvbytes}
+\end{equation}
+bytes to the cache. For Llama-3.2-3B-Instruct~\cite{meta2024llama32}, the model we use throughout this paper ($L = 28$, $H_{kv} = 8$, $d_{head} = 128$), FP16 KV costs 114{,}688\,B per token. At 8k tokens of context, the cache holds $\sim$0.94\,GB, almost half the size of the model's 2.01\,GB of 4-bit weights.
 
-\subsection{Something Something Agent Loop}
-Fill me
+Because a decode pass reads both the weights and the whole cache, a first-order model of the time per generated token is
+\begin{equation}
+  t_{tok} \approx \frac{W}{BW_{DRAM}} + \frac{T \cdot b_{KV}}{BW_{kv}},
+  \label{eq:decode}
+\end{equation}
+where $W$ is the weight bytes, $T$ is the number of tokens in the cache, and $BW_{DRAM}$ and $BW_{kv}$ are the bandwidths the hardware achieves for weight and KV traffic. The first term is fixed by the model; the second grows with every token of context. On an edge SoC both terms draw on one shared DRAM pool, so a growing KV cache slows decode and costs energy on every generated token. Attention compute also grows with $T$, and on hardware with little parallelism it, not memory, can become the cost of context~\cite{dao2022flashattention}. Section~\ref{sec:bench} measures which of the two dominates on each of our platforms.
+
+\subsection{The Agent Loop}
+\label{sec:bg-agent}
+An LLM agent solves a task over many model calls. In the ReAct pattern~\cite{yao2023react}, each \emph{agent step} has the model write a short reasoning trace (\emph{Thought}), choose a tool (\emph{Action}) and give its input. A harness then runs the tool and appends the result (\emph{Observation}) to the prompt before the next step. A step therefore has four parts: prefill of the tokens added since the last step, decode of a short action, a \emph{tool gap} in which the model sits idle while the tool runs, and an append of the tool's result. The loop repeats until the model gives a final answer.
+
+Figure will come here!
+
+Two properties of this loop matter for memory. First, the context only grows: the system prompt, the question and every earlier step stay in the prompt unchanged, so the prefix of step $k{+}1$ is exactly the context of step $k$. A system that keeps the KV cache between steps only needs to prefill the new tokens. In the iGPU trace we record in Section~\ref{sec:traces}, re-prefilling the whole context at every step would process 139{,}226 tokens over 101 steps, while reusing the cached prefix processes only 13{,}321, $\sim$10.5$\times$ fewer. Second, the cache outlives each model call. It grows from $\sim$800 tokens at the first step to as many as 2{,}507 tokens by the last, and during every tool gap it sits idle while still occupying DRAM and paying for it in energy. Our measured tool gaps last a median of 0.43--0.54\,s, between 13\% and 39\% of each run's wall time. Standard memory systems see neither property: to the SoC, an agent's KV cache is ordinary DRAM traffic that is re-read every step and held through every gap.
 
 \subsection{Something Something Today's approach}
 Fill me
@@ -49,9 +82,9 @@ Fill me
 
 \section{Design}
 \input{figures/block_diagram}
-Figure~\ref{fig:block-diagram} shows the overall design of our memory tier with the three components M1, M2, and M3. The tier sits on the SoC between the compute cores and the I/O to the shared memory of the device. M1 holds and provides the earliest KV entries as the agent needs them throughout the agent loop for context and token generation. During the agent loop, M2 quantizes KV entries written to memory and dequantizes the entries read by the compute cores. M3 controls where the KV entries live during the tool gaps of the agent loop. The device still streams model weights from DRAM, can circumvent the hardware codec, and can use software prefix caching. Sections~\ref{sec:m1},~\ref{sec:m2}, and~\ref{sec:m3} describe the purpose and rules of the three mechanisms.
+Figure~\ref{fig:block-diagram} shows the overall design of our memory tier with the three components M1, M2, and M3. The tier sits on the SoC between the compute cores and the I/O to the device's shared memory. M1 holds and provides the earliest KV entries as the agent needs them throughout the agent loop for context and token generation. During the agent loop, M2 quantizes KV entries written to memory and dequantizes the entries read by the compute cores. M3 controls where the KV entries live during the agent loop's tool gaps. The device still streams model weights from DRAM, can circumvent the hardware codec, and can use software prefix caching. Sections~\ref{sec:m1},~\ref{sec:m2}, and~\ref{sec:m3} describe the purpose and rules of the three mechanisms.
 
-\subsection{Pinned Prefix Scratchpad (M1) - NOT DONE, REVIEW AND FILL IN REFERENCES}
+\subsection{Pinned Prefix Scratchpad (M1)}
 \label{sec:m1}
 A naive way to handle the KV cache during an agent task would be to drop it every step and recompute it during the prefill of the next step. This would waste energy redoing calculations and continuously increase the time to first token (TTFT) as context grows. A better way is to cache the computed KV entries of the prefix so that they can be reused (our baseline, B1). This reduces the number of computations when context is read at the beginning of an agent step, which is especially helpful for prefill, a compute-bound task~\cite{taherin2026hydra}. Most systems hold the KV cache in DRAM, but we propose holding it in a scratchpad for two reasons. First, if the KV entries were kept in a SoC’s normal cache hierarchy, the entries would be evicted often due to the large amount of model weights streamed from DRAM and other applications using the cache. Therefore, the agent workload would need to fetch most of the KV cache from DRAM even if it was not initially sent there. Second, a DRAM access costs $\sim$100$\times$ more energy than an access to SRAM~\cite{jouppi2021tpuv4i}. Additionally, without the scratchpad, the KV cache would use part of the DRAM’s limited bandwidth, increasing time for other data, such as the model weights, to be sent.
 
@@ -67,7 +100,18 @@ Similar to Oaken~\cite{kim2025oaken}, we assume that the codec is sized to match
 
 \subsection{Tool-gap Tier Controller (M3)}
 \label{sec:m3}
-Fill me
+During a tool gap the KV cache is idle, but it still occupies the scratchpad and DRAM and still costs energy. At the end of every agent step, M3 decides where the KV cache waits during the following gap through two decisions. For the scratchpad (D1), RETAIN keeps the pinned tokens in place and pays leakage for the gap, while GATE writes them back to DRAM, power-gates the scratchpad, and refills it before the next step. For the KV in DRAM (D2), KEEP leaves it in place, EVICT writes it to flash and prefetches it back before the next step, and DROP discards it so the next step re-prefills the whole context, as B0 does. Since M3 must decide before the gap's length is known, it predicts the gap with an exponentially weighted moving average of past gaps for the same tool ($\alpha = 0.5$), because tools have characteristic latencies. A tool that has never been seen is predicted a gap of zero, which forces the safe choice of RETAIN and KEEP.
+
+M3 chooses the option with the lowest predicted energy, using the same cost formulas the simulator charges. For a predicted gap $\hat{g}$, pinned bytes $B_S$, and DRAM bytes $B$,
+\begin{align}
+  E_{retain} &= P_{leak}\, SP\, \hat{g}, &
+  E_{gate} &= 2B_S\,(e_{SRAM} + e_{DRAM}) + 2\,t_{refill}\,P_{bg}, \nonumber\\
+  E_{keep} &= p_{ret}\, B\, \hat{g}, &
+  E_{evict} &= 2B\,(e_{DRAM} + e_{flash}) + (t_w + t_r)\,P_{bg},
+\end{align}
+where $P_{bg}$ is the chip's static power plus the DRAM's active background power paid while data moves, and the factors of two cover moving the data out and back. EVICT is only allowed if the flash write and read, $t_w + t_r$, fit in $\hat{g}$ with a 10\% margin, and DROP costs a full re-prefill of the context. Any option that would delay the next step is excluded, so M3 can never slow the agent down; this rules out DROP unless DRAM capacity forbids KEEP. If a gap ends before a reload finishes, the remaining time is added to the next step's time to first token.
+
+Whether KEEP costs anything depends on what DRAM does during a gap, so we evaluate two modes. In \emph{awake} mode, which matches our laptop's DDR5 SODIMMs~\cite{advantech_ddr5}, the whole DRAM stays in standby, and every policy pays its background power whether or not it holds KV, so KEEP is free ($p_{ret} = 0$). In \emph{pasr} mode, we assume an idealized partial-array self-refresh in which only the rows holding KV pay retention power, the most favorable case for EVICT.
 
 
 \section{Evaluation Methodology}
