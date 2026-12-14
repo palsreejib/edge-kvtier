@@ -49,15 +49,21 @@ Fill me
 
 \section{Design}
 \input{figures/block_diagram}
-Figure~\ref{fig:block-diagram} shows the overall design of our memory tier with the three components M1, M2, and M3.
+Figure~\ref{fig:block-diagram} shows the overall design of our memory tier with the three components M1, M2, and M3. The tier sits on SoC between the compute cores and the IO to the shared memory of the device. M1 holds and provides the earliest KV entries as the agent needs them throughout the agent loop for context and token generation. During the agent loop, M2 will quantize KV entries written to memory and dequantize the entries being read to the compute cores. M3 controls where the KV entries live during the tool gaps of the agent loop. The device still streams model weights from DRAM, can circumvent the hardware codec, and can use software prefix caching. Sections~\ref{sec:m1}, ~\ref{sec:m2}, and ~\ref{sec:m3} describe the purpose and rules of the three mechanisms.
 
-\subsection{Something Something M1}
+\subsection{Pinned Prefix Scratchpad (M1) - NOT DONE, REVIEW AND FILL IN REFERENCES}
+\label{sec:m1}
+A naive way to handle the KV cache during an agent task would be to drop it every step and recompute it during the prefill of the next step. This would waste energy redoing calculations and continuously increase the time to first token (TTFT) as context grows. A better way is to cache the computed KV entries of the prefix so that they can be reused. This reduces the number of computations when context is read at the beginning of an agent step which is especially helpful for prefill, a compute-bound task [hydra paper]. Most systems hold the KV cache in DRAM but we propose holding it in a scratchpad for two reasons. First, if the KV entries were kept in a SoC’s normal cache hierarchy, the entries would be evicted often due to the large amount of model weights streamed from DRAM and other applications using the cache. Therefore the agent workload would need to fetch most of the KV cache from DRAM even if it wasn’t initially sent there. Second, the penalty for accessing DRAM costs 10-100x more energy than an access to SRAM [Jouppi paper]. Additionally, without the scratchpad, the KV cache would use part of the DRAM’s limited bandwidth, increasing time for other information like the model weights to be sent.
+
+The scratchpad holds the first S tokens’ KV entries where S is the minimum between the number of total tokens the scratchpad can hold and the number of context tokens. At the beginning of an agent task, S starts at zero. During the agent task, S must be updated for the hardware to keep track of the KV cache. If the context is too large, the spillover KV entries are stored in DRAM. Our design doesn’t allow the scratchpad to hold any other data, even if the agent’s context is small. We also assume that pinned KV has no DRAM copy unless M3 gates the scratchpad. The earliest entries of the prefix are held in M1 so that they can keep the compute cores busy to at least partially hide the latency of accessing the remaining KV entries in DRAM. Additionally, the scratchpad tracks which entries are valid and which are not so that if the prefix changes between steps, the hardware can communicate which values can be reused and which can be dropped. 
+
+
+\subsection{KV Codec (M2)}
+\label{sec:m2}
 Fill me
 
-\subsection{Something Something M2}
-Fill me
-
-\subsection{Something Something M3}
+\subsection{Tool-gap Tier Controller (M3)}
+\label{sec:m3}
 Fill me
 
 
