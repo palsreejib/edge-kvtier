@@ -1,0 +1,73 @@
+% =====================================================================
+%  Tables: model parameters (Methodology, Configurations subsection)
+%  File:   paper/tables/parameter_tables.tex
+%  Use in main.tex:  \input{tables/parameter_tables}
+%  Values come from model/platform_constants.csv (fitted), model/constants.py
+%  (E_CONST, SIM_GLOBAL, E_SW_OVERHEAD_BY_PLATFORM) and model/model.py (LLAMA_3B,
+%  KV_FORMATS). Update here if those files change.
+%  Source labels: Fit = fitted to our measurements (Sec. calibration),
+%  Est. = estimated from the cited work, Asm. = assumption.
+% =====================================================================
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{8pt}
+\caption{Platform and model parameters. Fit: fitted to our llama.cpp measurements;
+Est.: estimated from the cited work; Asm.: assumption.
+Rows with only a citation are taken or scaled from that source.}
+\label{tab:platform-params}
+\begin{tabular}{@{}lcccl@{}}
+\toprule
+Parameter & CPU & iGPU & RTX 4060 & Source \\
+\midrule
+Weight bandwidth (GB/s)       & 50.2  & 44.4  & 211.8 & Fit \\
+KV bandwidth (GB/s)           & 16.0  & 30.7  & 227.0 & Fit \\
+Matmul rate (TFLOP/s)         & 0.96  & 2.39  & 31.8  & Fit \\
+Attention rate (TFLOP/s)      & 0.46  & 0.27  & 34.7  & Fit \\
+SW codec rate $C_{\mathrm{eff}}$ (Gop/s) & 54.9 & 35.3 & 149.0 & Fit \\
+SW codec energy overhead      & 32$\times$ & 35$\times$ & 18$\times$ & Est.~\cite{horowitz2014energy,dally2020dsa} \\
+Matmul / codec arithmetic     & int8 / f32 & f16 / f16 & f16 / f16 & \cite{llamacpp}, Asm. \\
+KV memory                     & DDR5  & DDR5  & GDDR6 & -- \\
+\midrule
+Flash save time               & \multicolumn{3}{c}{12.0\,ms + bytes / 0.97\,GB/s} & Fit \\
+Flash reload time             & \multicolumn{3}{c}{bytes / 2.00\,GB/s}            & Fit \\
+\midrule
+Model                         & \multicolumn{3}{c}{Llama-3.2-3B-Instruct, Q4\_K\_M} & \cite{meta2024llama32,bartowski_llama32_gguf} \\
+Layers / heads                & \multicolumn{3}{c}{28; 24 query, 8 KV; $d_{\mathrm{head}}=128$} & \cite{meta2024llama32} \\
+Weight bytes / FLOP params    & \multicolumn{3}{c}{2.01\,GB / $3.0\times10^{9}$} & -- \\
+KV per token (f16)            & \multicolumn{3}{c}{112\,KiB} & -- \\
+KV codec (q4\_0)              & \multicolumn{3}{c}{4-bit, 32-value groups, f16 scale; $r=0.281$} & \cite{llamacpp} \\
+Prefill chunk                 & \multicolumn{3}{c}{512 tokens} & \cite{llamacpp} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{8pt}
+\caption{Energy and hardware assumptions. Paired values are DDR5 / GDDR6 for
+DRAM rows and CPU \& iGPU / RTX 4060 for static power. Arithmetic rows show f16;
+int8 and f32 use the same table and scaling.
+Source labels as in Table~\ref{tab:platform-params}.}
+\label{tab:energy-params}
+\begin{tabular}{@{}lcccl@{}}
+\toprule
+Parameter & Low & Nominal & High & Source \\
+\midrule
+f16 add / mul (pJ)            & 0.11 / 0.24 & 0.16 / 0.34 & 0.24 / 0.51 & \cite{jouppi2021tpuv4i} \\
+SRAM access, 8\,KiB / 1\,MiB (pJ/B) & 0.66 / 1.23 & 0.94 / 1.75 & 1.41 / 2.63 & \cite{jouppi2021tpuv4i} \\
+SRAM leakage (mW/MB)          & 0.58 & 1.15 & 3.45 & \cite{aoyagi2026sram,kim2022intel4sram} \\
+DRAM access (pJ/B)            & 29.3 & 48.8 & 97.5 & \cite{horowitz2014energy,jouppi2021tpuv4i} \\
+DRAM active background (W)    & 1.29 / 2.52 & 1.38 / 2.80 & 1.58 / 3.22 & \cite{advantech_ddr5,samsung_gddr6,jedec2020ddr5} \\
+DRAM idle background (W)      & 0.54 / 1.57 & 0.61 / 1.99 & 0.70 / 2.29 & \cite{advantech_ddr5,samsung_gddr6,jedec2020ddr5} \\
+DRAM retention, PASR (mW/GB)  & 16.7 / 61.8 & 23.4 / 82.4 & 33.4 / 103 & \cite{advantech_ddr5,samsung_gddr6} \\
+Flash access (nJ/B)           & 0.5 & 1.0 & 2.0 & Asm. \\
+Static power (W)              & 2 / 6 & 4 / 12 & 8 / 24 & Asm. \\
+\midrule
+SRAM bandwidth (GB/s)         & \multicolumn{3}{c}{80} & \cite{lam2024meteorlake,wuu2022vcache} \\
+HW codec energy overhead      & \multicolumn{3}{c}{2$\times$} & Est.~\cite{dally2020dsa} \\
+\bottomrule
+\end{tabular}
+\end{table*}
