@@ -17,7 +17,7 @@
 \usepackage{tikz}
 \usepackage{float}
 \usepackage{multirow}
-\usetikzlibrary{arrows.meta, calc}
+\usetikzlibrary{arrows.meta, calc, decorations.pathreplacing}
 \graphicspath{{figures/}{../analysis/plots/}}
 
 \begin{document}
@@ -237,7 +237,7 @@ Median / max.\ tool gap (s)  & 0.43 / 5.29 & 0.52 / 1.07 & 0.54 / 3.62 \\
 
 Table~\ref{tab:traces} summarizes the traces. Although decoding is deterministic, the backends' numerics differ enough that the three runs diverge after their first steps, so we simulate each platform on its own trace. A 3B model is a weak multi-hop agent: only one of thirty task runs reached the correct answer, and 4--6 tasks per platform used all 16 steps. We still consider the traces valid memory workloads, since what the simulator consumes is the shape of the loop (context growth, reuse and gap lengths), not whether the answer was right. Failed tasks are, if anything, the longer ones, so they stress the KV cache more. Figure~\ref{fig:timepies} shows where the measured time went. Decode dominates on the CPU and iGPU, and tool gaps take 13--39\% of each run, which is the idle time M3 works with.
 
-\begin{figure*}[H]
+\begin{figure*}[t]
 \centering
 \includegraphics[width=0.85\textwidth]{time_pies.png}
 \caption{Measured split of each platform's agent run into decode, prefill and tool gaps, summed over all steps of its trace.}
@@ -299,7 +299,7 @@ Table~\ref{tab:overall} compares the naive baseline B0, the prefix-cache baselin
 \end{tabular}
 \end{table}
 
-\begin{figure*}[H]
+\begin{figure*}[t]
 \centering
 \includegraphics[width=\textwidth]{traffic_bars_igpu.png}
 \caption{iGPU trace: total DRAM traffic split into weights and KV, KV DRAM traffic alone, total time and total energy for the baselines, P and its ablations.}
