@@ -22,6 +22,8 @@ Outputs. Every run overwrites the previous files (same names):
     analysis/plots/energy_total_<platform>.png    total energy: policies x 3 scenarios x {active, pasr}
     analysis/plots/energy_ranking_<platform>.png  policy order per (mode, scenario), lines link each policy
     analysis/plots/energy_saved_<platform>.png    % of B1's energy saved by each policy
+    analysis/plots/energy_ranking_4060_active.pdf paper version of the ranking chart (PAPER_RANKING): one platform,
+                                                  one DRAM mode, one column wide, no titles or energy values
     analysis/plots/energy_waterfall_<platform>.png where P's saving vs B1 comes from, one panel per scenario
                                                   (--waterfall-mode picks the DRAM mode, default active)
     results/energy/energy_waterfall.csv           the data behind it, for every policy vs B1: one row per
@@ -95,6 +97,10 @@ SCENARIO_COLORS = {"e_pessimistic": "#84b9f3", "e_nominal": "#2370cd", "e_optimi
 POLICY_COLORS = {"B1": "#257de0", "P": "#f47230", "P-M1": "#00b894", "P-M2": "#f2a600", "P-M3": "#ee7fac"}
 INK, INK_2, GRID = "#191919", "#666666", "#e6e6e6"
 TIE_PCT = 0.5          # ranking chart: neighbours closer than this (% of the lower energy) get an "≈" mark
+# Paper figure: one compact ranking chart, one column wide (ACM sigconf \columnwidth = 3.33 in)
+PAPER_RANKING = ("4060", "active")           # (platform, DRAM mode)
+PAPER_COLUMN_IN = 3.33
+SCENARIO_LABELS = {"e_pessimistic": "Pessimistic", "e_nominal": "Nominal", "e_optimistic": "Optimistic"}
 
 SUMMARY_FIRST_COLS = ["platform", "policy", "scenario", "mode", "energy_J", "saved_vs_B1_pct", "energy_rank",
                       "total_s", "dram_gib", "dram_kv_gib", "e_compute_mJ", "e_mem_mJ", "e_codec_mJ", "e_leak_mJ",
@@ -319,6 +325,51 @@ def plot_ranking(summary: pd.DataFrame, platform: str, subtitle: str, path: Path
     return path
 
 
+def plot_ranking_paper(summary: pd.DataFrame, platform: str, mode: str, path: Path, policies: list[str]) -> Path:
+    """Compact bump chart for the paper: one DRAM mode, one row per energy scenario, policies left to right from
+    least to most energy, each policy's nodes joined across rows, "≈" between neighbours within TIE_PCT. No
+    titles and no energy values; one column wide, vector PDF."""
+    from analysis.codec_sweep import _paper_style
+    _paper_style()
+    g = summary[(summary["platform"] == platform) & (summary["mode"] == mode) & summary["policy"].isin(policies)]
+    scen = [sc for sc in SCENARIO_ORDER if not g[g["scenario"] == sc].empty]
+    n = len(policies)
+    fig, ax = plt.subplots(figsize=(PAPER_COLUMN_IN, 0.42 * len(scen) + 0.36))
+    x0 = -1.8                                          # scenario names live left of rank 0's label
+    ax.set_xlim(x0 - 0.05, n - 0.38)
+    ax.set_ylim(len(scen) - 0.62, -0.85)
+    ax.axis("off")
+    pos = {}
+    for k, sc in enumerate(scen):
+        r = g[g["scenario"] == sc].sort_values("energy_J")
+        for rank, rr in enumerate(r.itertuples()):
+            pos[(k, rr.policy)] = (rank, k)
+        e = r["energy_J"].to_numpy()
+        for rank in range(len(e) - 1):
+            if (e[rank + 1] - e[rank]) / e[rank] * 100 < TIE_PCT:
+                # in the gap between a node and the next policy's label, on the row
+                ax.text(rank + 0.27, k, "≈", ha="center", va="center", fontsize=8.5, color=INK, zorder=4)
+        ax.text(x0, k, SCENARIO_LABELS.get(sc, sc), ha="left", va="center", fontsize=7.5, color=INK)
+    for pol in policies:
+        pts = [pos[(k, pol)] for k in range(len(scen)) if (k, pol) in pos]
+        ax.plot([p[0] for p in pts], [p[1] for p in pts], color=POLICY_COLORS[pol], lw=1.6, alpha=0.85, zorder=2,
+                solid_capstyle="round")
+        ax.scatter([p[0] for p in pts], [p[1] for p in pts], s=34, color=POLICY_COLORS[pol], edgecolor="white",
+                   linewidth=1.0, zorder=3)
+        for x, y in pts:
+            ax.text(x - 0.09, y, pol, ha="right", va="center", fontsize=7, color=INK, zorder=4,
+                    bbox=dict(boxstyle="round,pad=0.06", facecolor="white", edgecolor="none", alpha=0.9))
+    ax.text(0, -0.62, "least energy", ha="center", va="center", fontsize=6.8, color=INK_2)
+    ax.text(n - 1, -0.62, "most energy", ha="center", va="center", fontsize=6.8, color=INK_2)
+    ax.annotate("", xy=(n - 1.65, -0.62), xytext=(0.65, -0.62),
+                arrowprops=dict(arrowstyle="-|>", color=INK_2, lw=0.7, mutation_scale=7))
+    fig.subplots_adjust(left=0.01, right=0.99, top=0.99, bottom=0.01)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path)
+    plt.close(fig)
+    return path
+
+
 def energy_components(row) -> dict[str, float]:
     """Split one run's total energy (J) into the waterfall components. They sum to energy_J exactly:
     energy = compute + mem + codec + leak + refill + gaps, with leak = (SRAM leak + DRAM active background
@@ -493,6 +544,9 @@ def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
                                   fmt="{:.0f}%"))
             made.append(plot_waterfall(waterfall, platform, a.waterfall_mode, sub,
                                        p0 / f"energy_waterfall_{platform}.png"))
+        plat, mode = PAPER_RANKING
+        if plat in traces:
+            made.append(plot_ranking_paper(summary, plat, mode, p0 / f"energy_ranking_{plat}_{mode}.pdf", POLICIES))
         print(f"Wrote {len(made)} plots to {p0}")
     return summary, ranking
 

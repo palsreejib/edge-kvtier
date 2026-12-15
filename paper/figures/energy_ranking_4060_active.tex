@@ -1,0 +1,20 @@
+% =====================================================================
+%  Figure: policy energy ranking on the RTX 4060 (DRAM awake in gaps)
+%  File:   paper/figures/energy_ranking_4060_active.tex
+%  Image:  paper/figures/energy_ranking_4060_active.pdf
+%          (copied from analysis/plots/; re-copy if you regenerate it)
+%
+%  Use in main.tex:   \input{figures/energy_ranking_4060_active}
+%  Preamble needs:    \usepackage{float}  ([H] keeps it where it is input)
+% =====================================================================
+\begin{figure}[H]
+\centering
+% ---- Image: drawn one column wide (3.33 in x 1.6 in); 0.9 keeps the 7 pt labels readable ----
+\includegraphics[width=0.9\columnwidth]{figures/energy_ranking_4060_active.pdf}
+% ---- Caption + label (label must stay after caption) ----
+\caption{Policy ranking by total energy on the RTX 4060 (DRAM awake in
+tool gaps) under the pessimistic, nominal and optimistic energy scenarios.
+Policies run from least to most energy; $\approx$ marks neighbors within
+0.5\%.}
+\label{fig:energy-ranking}
+\end{figure}
