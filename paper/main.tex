@@ -107,36 +107,79 @@ During a tool gap the KV cache is idle, but it still occupies the scratchpad and
 
 M3 chooses the option with the lowest predicted energy, using the same cost formulas the simulator charges. For a predicted gap $\hat{g}$, pinned bytes $B_S$, and DRAM bytes $B$,
 \begin{align}
-  E_{retain} &= P_{leak}\, SP\, \hat{g}, &
-  E_{gate} &= 2B_S\,(e_{SRAM} + e_{DRAM}) + 2\,t_{refill}\,P_{bg}, \nonumber\\
-  E_{keep} &= p_{ret}\, B\, \hat{g}, &
-  E_{evict} &= 2B\,(e_{DRAM} + e_{flash}) + (t_w + t_r)\,P_{bg},
+  E_{retain} &= P_{leak}\, SP\, \hat{g}, \nonumber\\
+  E_{gate}   &= 2B_S\,(e_{SRAM} + e_{DRAM}) \nonumber\\
+             &\quad + 2\,t_{refill}\,(P_{bg} + P_{leak}\,SP), \nonumber\\
+  E_{keep}   &= p_{ret}\, B\, \hat{g}, \nonumber\\
+  E_{evict}  &= 2B\,(e_{DRAM} + e_{flash}) + (t_{fw} + t_{fr})\,P_{bg},
 \end{align}
-where $P_{bg}$ is the chip's static power plus the DRAM's active background power paid while data moves, and the factors of two cover moving the data out and back. EVICT is only allowed if the flash write and read, $t_w + t_r$, fit in $\hat{g}$ with a 10\% margin, and DROP costs a full re-prefill of the context. Any option that would delay the next step is excluded, so M3 can never slow the agent down; this rules out DROP unless DRAM capacity forbids KEEP. If a gap ends before a reload finishes, add the remaining time to the next step's time to first token.
+where $P_{bg}$ is the chip's static power plus the DRAM's active background power paid while data moves, $p_{ret}$ is the DRAM retention power per byte held, $e_{flash}$ is the flash energy per byte, $t_{refill}$ is the time to refill the scratchpad from DRAM, the remaining symbols are defined in Section~\ref{sec:impl}, and the factors of two cover moving the data out and back. EVICT is only allowed if the flash write and read times, $t_{fw} + t_{fr}$, fit in $\hat{g}$ with a 10\% margin, and DROP costs a full re-prefill of the context. Any option that would delay the next step is excluded, so M3 can never slow the agent down; this rules out DROP unless DRAM capacity forbids KEEP. If a gap ends before a reload finishes, add the remaining time to the next step's time to first token.
 
 Whether KEEP costs anything depends on what DRAM does during a gap, so we evaluate two modes. In \emph{awake} mode, which matches our laptop's DDR5 SODIMMs~\cite{advantech_ddr5}, the whole DRAM stays in standby, and every policy pays its background power whether or not it holds KV, so KEEP is free ($p_{ret} = 0$). In \emph{pasr} mode, we assume an idealized partial-array self-refresh in which only the rows holding KV pay retention power, the most favorable case for EVICT.
 
 
 \section{Evaluation Methodology}
 
+\subsection{Implementation (analytical model)}
+\label{sec:impl}
+To implement the design, we use a calibrated analytical model because we are studying system-level trade-offs. Our results benefit from fast sweeps using many traces because they look at relative rankings and a knee location. When building the equations for the model, we focused on calculating bytes moved, operations performed, compute and data movement time, and compute and memory energy. For all attention computations, we chose to not include softmax and online rescaling in flash attention computations in the model since they are small next to the matrix math. Another assumption shared across the model is that the model treats every KV and weight byte not in our scratchpad as a DRAM access using fitted bandwidths in Table~\ref{tab:platform-params}. The only exception is our model using cache hits for the CPU with a software codec because charging the CPU's per-row KV re-reads to DRAM fitted prefill well but had 3$\times$ higher held-out error on average and up to 15.7\% decode error at an 8k-token context. Lastly, M1 and M2 are modeled per chunk: instead of processing a long context all in one go, llama.cpp breaks it into 512-token chunks that run back to back through the compute cores. Decode is run as a chunk with only one token. Next, we will break down the core equations, what the model leaves out, and any platform-dependent behavior for M1, M2, M3, and the trace simulator that combines them.
+
+\noindent\textbf{M1 Model:}
+Per chunk, M1's model calculates the total number of bytes written to and read from the scratchpad and DRAM, time to move chunks using KV bandwidths in Table~\ref{tab:platform-params} and the SRAM bandwidth in Table~\ref{tab:energy-params}, and energy of the bytes moved. The time calculations do not include travel latency. There is no platform-dependent behavior for M1.
+
+\noindent\textbf{M2 Model:}
+Per chunk, M2's model calculates the number of KV elements written and read for DRAM and the scratchpad, the time to decode and time to encode the entries, the energy to decode and encode, and the number of bytes saved by using a quantized KV cache. If the codec isn't used, then the KV cache format is made FP16. Our calibration indicated that the llama.cpp CPU backend rereads every cached value for each row of queries. The CPU using a software codec uses Equation~\ref{eq:cpu-rereads}, where $n$ is the number of new tokens and $T$ is the number of tokens the cache holds already, to calculate the number of tokens decoded.
+\begin{equation}
+  \mathit{sum} = nT + \frac{n(n+1)}{2}
+  \label{eq:cpu-rereads}
+\end{equation}
+A hardware codec on the CPU does not use this because we assume the attention unit reuses a decoded block across the queries in a chunk.
+
+\noindent\textbf{M3 Model:}
+Section~\ref{sec:m3} describes the decision process made by M3. The M3 cost model reports the gap decision for the scratchpad and DRAM, the time its data movement is exposed (not hidden), and the energy consumed from bytes moved and static power. The model leaves out leakage for a gated SRAM, wake time for a gated SRAM, and flash wear and write amplification, and it does not check GATE's refill time against slack. There is no platform-dependent behavior for M3.
+
+\noindent\textbf{Trace Simulator Model:}
+The simulator owns the trace loop, policy setup, the chunk loop, $T$ (tokens in the cache) and $S$ (tokens in the scratchpad) state, combining times, leakage, energy totals, and outputs. It calculates each chunk’s compute FLOPs, energy, and time. The per-step replay is described in Section~\ref{sec:traces}. For a chunk of $n$ new tokens on $T$ cached tokens, the weight matmuls take $t_{wc} = 2N_{p}n/R_{c}$ and attention takes $t_{attn} = F_{attn}/R_{a}$, where $N_p$ is the model's parameter count, $R_c$ and $R_a$ are the fitted matmul and attention rates, and $F_{attn} = 4 \cdot L \cdot H_{q} \cdot d_{head} \cdot \mathit{sum}$ is the attention FLOPs for $H_q$ query heads, with $\mathit{sum}$ from Equation~\ref{eq:cpu-rereads}. Weights stream from DRAM in $t_{w} = W/BW_{DRAM}$, and KV moves in $t_{kv} = \max(B_{DRAM}/BW_{kv},\ B_{SRAM}/BW_{SRAM})$, where $B_{DRAM}$ and $B_{SRAM}$ are the KV bytes the chunk reads and writes in DRAM and the scratchpad and $BW_{SRAM}$ is the SRAM bandwidth. The codec takes $t_{codec}$, M2's encode plus decode time. On the GPUs, these overlap:
+\begin{equation}
+  \begin{aligned}
+    t_{chunk}^{SW} &= \max\bigl(t_{wc} + t_{attn} + t_{codec},\ t_{w} + B_{DRAM}/BW_{kv},\\
+                   &\qquad\quad B_{SRAM}/BW_{SRAM}\bigr),\\
+    t_{chunk}^{HW} &= \max\bigl(t_{wc} + t_{attn},\ t_{w} + B_{DRAM}/BW_{kv},\\
+                   &\qquad\quad B_{SRAM}/BW_{SRAM},\ t_{codec}\bigr),
+  \end{aligned}
+  \label{eq:tchunk-gpu}
+\end{equation}
+where SW and HW mark the software and hardware codecs. On the CPU, llama.cpp runs the weight matmuls and then attention, so their times add:
+\begin{equation}
+  \begin{aligned}
+    t_{chunk}^{SW} &= \max(t_{wc}, t_{w}) + t_{attn} + t_{kv} + t_{codec},\\
+    t_{chunk}^{HW} &= \max(t_{wc}, t_{w}) + t_{attn} + \max(t_{kv}, t_{codec}).
+  \end{aligned}
+  \label{eq:tchunk-cpu}
+\end{equation}
+Each chunk's energy counts events plus static power over its time:
+\begin{equation}
+  \begin{aligned}
+    E_{chunk} &= F\,e_{op} + (W + B_{DRAM})\,e_{DRAM} + B_{SRAM}\,e_{SRAM}\\
+              &\quad + E_{codec} + (P_{leak}\,SP + P_{DRAM} + P_{static})\,t_{chunk},
+  \end{aligned}
+  \label{eq:echunk}
+\end{equation}
+where $F = 2N_{p}n + F_{attn}$ is the chunk's FLOPs, $e_{op}$ is the energy per FLOP, $e_{DRAM}$ and $e_{SRAM}$ are the energies per byte of DRAM and SRAM access, $E_{codec}$ is M2's encode and decode energy, $P_{leak}$ is the SRAM leakage per MB of scratchpad size $SP$, $P_{DRAM}$ is the DRAM's active background power, and $P_{static}$ is the chip's static power (values in Table~\ref{tab:energy-params}). Gap energy from M3 is added to the next step. Except for codec time, the model leaves out the CPU re-read time.
+
+
 \subsection{Configurations, Baselines and Metrics}
 \label{sec:configs}
 \input{tables/parameter_tables}
-
-Our analytical model in Section~\ref{sec:impl} configures for three platforms which Table~\ref{tab:platform-params} contains measurements for, allowing our tests to reveal if it predicts improvements across different SoC cores. The model always uses the nominal energy values from Table~\ref{tab:energy-params} except for a sensitivity analysis. DRAM energy is scaled from Horowitz's~\cite{horowitz2014energy} DDR3/4 figure into the GDDR range reported by Jouppi~\cite{jouppi2021tpuv4i}. An included option for DRAM energy in tool gaps is to assume active power draw vs partial-array self-refresh (PASR) power draw. The low/nominal/high energy scaling enables us to test the three scenarios in Table~\ref{tab:energy-scenarios}. Pessimistic reduces our memory tier's contributions, optimistic does the opposite of pessimistic, and nominal is for typical system operation.
+Our analytical model in Section~\ref{sec:impl} is configured for three platforms, whose fitted constants are listed in Table~\ref{tab:platform-params}, allowing our tests to reveal whether it predicts improvements across different memory architectures. Unless stated otherwise, the model uses the nominal energy values from Table~\ref{tab:energy-params}. DRAM access energy is scaled from Horowitz’s DDR3/4 figure~\cite{horowitz2014energy} into the GDDR6 range reported by Jouppi et al.~\cite{jouppi2021tpuv4i}. An included option for DRAM energy in tool gaps is either precharge-standby (awake) background power or partial-array self-refresh (pasr). The low/nominal/high energy scaling enables us to test the three scenarios in Table~\ref{tab:energy-scenarios}. Pessimistic picks, for each parameter, the value that hurts the memory tier; optimistic picks the value that favors it; and nominal is for typical system operation.
 
 \input{tables/energy_scenarios}
 
-The nominal energy scenario is used by default for simulations, but a sensitivity sweep using the different energy scenarios predicts if our model's relative results hold despite using literature and assumed energy values. For M3 configuration, we don't allow it to add latency and use an oracle predictor to set its upper bound. Other general key parameters with their typical values are: scratchpad size (64\,MiB), tool gap DRAM mode (awake), DRAM capacity for KV (infinite), codec type (hardware), and attention using a fused kernel (true).
+A sensitivity sweep using the different energy scenarios tests whether our model’s relative results hold despite our use of literature and assumed energy values. We do not allow M3 to add latency, and it uses an EWMA predictor. An oracle predictor is used only in P (oracle), which sets M3’s upper bound. Unless stated otherwise, we use the following: scratchpad size (64\,MiB), DRAM tool gap mode (awake), DRAM capacity for KV (unbounded), codec type (hardware), and fused attention kernel (true).
 
-Our proposed design policy, P, contains the three design mechanisms and default configuration values. It is tested against baselines B0 and B1. B0 is the lower bound where prefix caching is not used and KV entries are dropped every step. B1 is the primary baseline, using prefix caching of FP16 KV entries. To fairly compare against P, we make B1 pay DRAM retention energy during tool gaps and assume B1's DRAM cache size is unbounded. B1 is the stronger baseline since llama.cpp uses prefix caching. Our ablation tests P$-$M1, P$-$M2, and P$-$M3, remove the mechanism that P is subtracted by in the name so we can identify which mechanism is most helpful.
+Our proposed design policy, P, combines M1--M3 with the settings above. It is tested against baselines B0 and B1. B0, the naive lower bound, re-prefills the full context every step. B1 is the primary baseline, using prefix caching of FP16 KV entries. To fairly compare against P, we apply the same gap energy rules to B1 and P in both awake and pasr modes. B1 reflects current practice since llama.cpp’s prompt cache keeps the prefix KV in DRAM. Our ablations, P$-$M1, P$-$M2, and P$-$M3, each remove one mechanism to measure its individual impact. P$-$M3 forces RETAIN and KEEP in every gap to match B1’s gap behavior.
 
-We report four metrics per task, summed over all traces and with P percentage savings normalized to B1: total and KV-only DRAM traffic, TTFT per step, end-to-end task time, and energy per task. The DRAM traffic determines bandwidth contention and memory energy. TTFT determines the delay a user sees after each tool call.
-
-
-\subsection{Implementation (analytical model)}
-\label{sec:impl}
-Fill me
+We report four metrics per trace: total and KV-only DRAM traffic, average TTFT, total prefill and decode time, and total energy, with percentages comparing P to B1. DRAM traffic determines bandwidth contention and memory energy. TTFT is the delay a user sees after each tool call
 
 
 \subsection{Benchmarks}
@@ -213,7 +256,7 @@ The simulator replays a trace one row at a time under a chosen policy (Section~\
 \end{equation}
 then prefills $P_{new} = \max(1,\ \texttt{ctx\_tokens}_k - R_k)$ tokens on top of $T = \texttt{ctx\_tokens}_k - P_{new}$ cached tokens. Prefill runs in chunks of $c = 512$ tokens, matching llama.cpp's micro-batch, and decode runs $\texttt{out\_tokens}_k - 1$ single-token passes, since the first generated token comes out of prefill. For each chunk the simulator calls M1 for the bytes read and written at each memory level, adds the weight traffic, calls M2 for the codec cost, adds the model's compute, and combines them into a time and an energy as described in Section~\ref{sec:impl}. After each step except the last of a task, it asks M3 for a gap decision and charges it with the actual gap when the next step is costed. Because the token counts come from the trace, every policy processes the same agent behavior, and differences between policies come only from where the KV lives and in what format.
 
-\subsection{Something Something Model Calibration and Validation}
+\subsection{Model Calibration and Validation}
 \label{sec:calib}
 Fill me
 
