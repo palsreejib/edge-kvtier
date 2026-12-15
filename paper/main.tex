@@ -118,14 +118,24 @@ Whether KEEP costs anything depends on what DRAM does during a gap, so we evalua
 
 
 \section{Evaluation Methodology}
-\input{tables/parameter_tables}
 
 \subsection{Configurations, Baselines and Metrics}
-Our  analytical model in section {implementation section} configures for three platforms which Table 1 contains measurements for, allowing our tests to reveal if it predicts improvements across different SoC cores. The model always uses the nominal energy values from table 2 except for a sensitivity analysis. The low/nominal/high energy scaling enables us to test three scenarios: pessimistic that hurts our memory tier results, nominal for typical operation, and optimistic 
+\label{sec:configs}
+\input{tables/parameter_tables}
+
+Our analytical model in Section~\ref{sec:impl} configures for three platforms which Table~\ref{tab:platform-params} contains measurements for, allowing our tests to reveal if it predicts improvements across different SoC cores. The model always uses the nominal energy values from Table~\ref{tab:energy-params} except for a sensitivity analysis. DRAM energy is scaled from Horowitz's~\cite{horowitz2014energy} DDR3/4 figure into the GDDR range reported by Jouppi~\cite{jouppi2021tpuv4i}. An included option for DRAM energy in tool gaps is to assume active power draw vs partial-array self-refresh (PASR) power draw. The low/nominal/high energy scaling enables us to test the three scenarios in Table~\ref{tab:energy-scenarios}. Pessimistic reduces our memory tier's contributions, optimistic does the opposite of pessimistic, and nominal is for typical system operation.
+
 \input{tables/energy_scenarios}
+
+The nominal energy scenario is used by default for simulations, but a sensitivity sweep using the different energy scenarios predicts if our model's relative results hold despite using literature and assumed energy values. For M3 configuration, we don't allow it to add latency and use an oracle predictor to set its upper bound. Other general key parameters with their typical values are: scratchpad size (64\,MiB), tool gap DRAM mode (awake), DRAM capacity for KV (infinite), codec type (hardware), and attention using a fused kernel (true).
+
+Our proposed design policy, P, contains the three design mechanisms and default configuration values. It is tested against baselines B0 and B1. B0 is the lower bound where prefix caching is not used and KV entries are dropped every step. B1 is the primary baseline, using prefix caching of FP16 KV entries. To fairly compare against P, we make B1 pay DRAM retention energy during tool gaps and assume B1's DRAM cache size is unbounded. B1 is the stronger baseline since llama.cpp uses prefix caching. Our ablation tests P$-$M1, P$-$M2, and P$-$M3, remove the mechanism that P is subtracted by in the name so we can identify which mechanism is most helpful.
+
+We report four metrics per task, summed over all traces and with P percentage savings normalized to B1: total and KV-only DRAM traffic, TTFT per step, end-to-end task time, and energy per task. The DRAM traffic determines bandwidth contention and memory energy. TTFT determines the delay a user sees after each tool call.
 
 
 \subsection{Implementation (analytical model)}
+\label{sec:impl}
 Fill me
 
 
@@ -204,6 +214,7 @@ The simulator replays a trace one row at a time under a chosen policy (Section~\
 then prefills $P_{new} = \max(1,\ \texttt{ctx\_tokens}_k - R_k)$ tokens on top of $T = \texttt{ctx\_tokens}_k - P_{new}$ cached tokens. Prefill runs in chunks of $c = 512$ tokens, matching llama.cpp's micro-batch, and decode runs $\texttt{out\_tokens}_k - 1$ single-token passes, since the first generated token comes out of prefill. For each chunk the simulator calls M1 for the bytes read and written at each memory level, adds the weight traffic, calls M2 for the codec cost, adds the model's compute, and combines them into a time and an energy as described in Section~\ref{sec:impl}. After each step except the last of a task, it asks M3 for a gap decision and charges it with the actual gap when the next step is costed. Because the token counts come from the trace, every policy processes the same agent behavior, and differences between policies come only from where the KV lives and in what format.
 
 \subsection{Something Something Model Calibration and Validation}
+\label{sec:calib}
 Fill me
 
 
