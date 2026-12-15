@@ -11,8 +11,19 @@ Outputs. Every run overwrites the previous sweep's files (same names), so the fo
     results/M1_sweep/knee_and_min.csv       one row per platform: the knee and the energy minimum
     results/M1_sweep/<trace>_steps.csv      full per-step simulator output for every size (simulator format)
     results/M1_sweep/<trace>_tasks.csv      full per-task simulator output for every size
-    analysis/plots/m1_sweep.png             KV DRAM traffic (top row) and energy (bottom row) vs size, per platform
-    analysis/plots/m1_sweep_<platform>.png  the same for one platform (for a single slide)
+    analysis/plots/m1_sweep.pdf             one panel per platform (7 in wide, two-column figure): KV DRAM traffic
+                                            (blue, left axis from 0) and total energy (red, right axis zoomed to
+                                            the data) vs scratchpad size on a log2 axis (0 MiB one step left of
+                                            the smallest size, with a break mark); dotted line = knee, open ring
+                                            = energy minimum. Same style as analysis/codec_sweep.py.
+    analysis/plots/m1_sweep_<platform>.pdf  the same for one platform (3.4 in wide, one column)
+    results/M1_sweep/<platform>_codec_compare.csv  CPU and iGPU: the sweep again with the HW codec's throughput
+                                            sized to SRAM bandwidth (T_codec_tuner = BW_SRAM / BW_kv), next to
+                                            the original rows
+    analysis/plots/m1_sweep_cpu_codec_sram.pdf  the CPU sweep with that codec (solid) over the original (dashed)
+    analysis/plots/m1_sweep_codec_sram_cpu_igpu.pdf  CPU and iGPU panels stacked in one ACM sigconf column
+                                            (3.33 in wide), same solid/dashed scheme
+                                            Skip all three with --no-codec-compare.
 
 Knee: the smallest swept size that removes at least --knee-frac (default 90%) of the KV DRAM traffic the
 scratchpad can remove, i.e. dram_kv_gib <= kv(smallest size) - frac * (kv(smallest size) - min kv over the sweep).
@@ -26,6 +37,7 @@ Run from the repo root:
 """
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -39,12 +51,14 @@ import matplotlib                                                   # noqa: E402
 matplotlib.use("Agg")                                               # file output only, no display needed
 import matplotlib.pyplot as plt                                     # noqa: E402
 from matplotlib.lines import Line2D                                 # noqa: E402
-from matplotlib.ticker import FuncFormatter                         # noqa: E402
+from matplotlib.ticker import FuncFormatter, MaxNLocator           # noqa: E402
 
 from model.model import DEFAULT_N_UBATCH, MEBI                      # noqa: E402
 from model.constants import SCENARIOS                               # noqa: E402
-from model.simulator import MissingConstantError, TraceSimulator, make_policy   # noqa: E402
+from model.simulator import MissingConstantError, TraceSimulator, load_params, make_policy   # noqa: E402
 from analysis.run_all import MODES, canonical_platform, find_traces, summarize_run  # noqa: E402
+# same colors, sizes and paper style as the codec sweep, so the figures match in the paper
+from analysis.codec_sweep import BLUE, RED, INK_2, GRID, LW, MS, HEAD_BYTES, _paper_style  # noqa: E402
 
 DEFAULT_SIZES_MIB = (0, 1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 256)
 DEFAULT_KNEE_FRAC = 0.90
@@ -55,13 +69,16 @@ POINTS_CSV = "knee_and_min.csv"
 PLOT_NAME = "m1_sweep"
 POLICY = "P"
 
-PLATFORM_LABELS = {"cpu": "CPU", "igpu": "iGPU (Arc, shared DDR5)", "4060": "RTX 4060 (GDDR6)"}
-# Reference palette (dataviz skill): categorical slots 1-2 for the two measures, text inks for annotations.
-COLOR_KV = "#257de0"
-COLOR_ENERGY = "#f47230"
-INK = "#191919"
-INK_2 = "#666666"
-GRID = "#e6e6e6"
+PLATFORM_LABELS = {"cpu": "CPU", "igpu": "iGPU", "4060": "RTX 4060"}
+PLATFORM_ORDER = ("cpu", "igpu", "4060")
+XLABEL = "Scratchpad size (MiB, log scale)"
+# CPU codec comparison: the original codec (throughput sized to DRAM KV bandwidth) drawn behind, dashed and faded
+CODEC_COMPARE_CSV = "{platform}_codec_compare.csv"
+CODEC_COMPARE_PLOT = "m1_sweep_cpu_codec_sram"
+CODEC_STACK_PLATFORMS = ("cpu", "igpu")
+CODEC_STACK_PLOT = "m1_sweep_codec_sram_cpu_igpu"
+COLUMN_IN = 3.33      # ACM sigconf \columnwidth: (8.5 in page - 2 x 54 pt margins - 24 pt column gap) / 2
+BG_ALPHA, BG_LW, BG_MS, BG_DASH = 0.45, 1.0, 3.0, (0, (3.5, 2))
 
 SUMMARY_FIRST_COLS = ["platform", "sp_mib", "mode", "M_tokens", "dram_kv_gib", "kv_reduction_frac", "energy_J",
                       "energy_vs_sp0_pct", "is_knee", "is_energy_min", "total_s", "dram_gib", "dram_weights_gib",
@@ -72,8 +89,9 @@ SUMMARY_FIRST_COLS = ["platform", "sp_mib", "mode", "M_tokens", "dram_kv_gib", "
 #   SWEEP
 ###################################################################################
 def run_sweep(traces: dict, sizes_mib: list[float], mode: str, *, scenario: str, sw_codec: bool,
-              fused_kernel: bool, chunk: int, quiet: bool = False):
-    """Run P at every size on every trace. Returns (summary rows, {trace path: (steps, tasks)})."""
+              fused_kernel: bool, chunk: int, quiet: bool = False, overrides: dict | None = None):
+    """Run P at every size on every trace. overrides: extra constants (e.g. T_codec_tuner) for every run.
+    Returns (summary rows, {trace path: (steps, tasks)})."""
     rows, detail = [], {}
     n_runs, i = len(traces) * len(sizes_mib), 0
     for platform, (path, trace) in traces.items():
@@ -82,7 +100,8 @@ def run_sweep(traces: dict, sizes_mib: list[float], mode: str, *, scenario: str,
             i += 1
             policy = make_policy(POLICY, sp_bytes=int(round(mib * MEBI)), sw_codec=sw_codec,
                                  fused_kernel=fused_kernel, chunk=chunk)
-            sim = TraceSimulator(policy, scenario=scenario, overrides={"gap_dram_mode": MODES[mode]})
+            sim = TraceSimulator(policy, scenario=scenario,
+                                 overrides={"gap_dram_mode": MODES[mode], **(overrides or {})})
             try:
                 steps, tasks = sim.run(trace)
             except MissingConstantError as e:
@@ -172,109 +191,214 @@ def write_outputs(summary: pd.DataFrame, points: pd.DataFrame, detail: dict, out
 
 
 ###################################################################################
-#   PLOTS
+#   PLOTS (paper style, shared with analysis/codec_sweep.py)
 ###################################################################################
-def _style(ax):
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    for side in ("left", "bottom"):
-        ax.spines[side].set_color(INK_2)
-    ax.tick_params(colors=INK_2, labelsize=8.5, length=3)
-    ax.yaxis.grid(True, color=GRID, linewidth=0.8)
+def _xpos(sizes) -> dict[float, float]:
+    """x position of each size on a log2 axis. 0 MiB has no log, so it sits one step left of the smallest
+    non-zero size (a break mark on the axis shows the gap)."""
+    pos = [s for s in sizes if s > 0]
+    zero_x = math.log2(min(pos)) - 1 if pos else 0.0
+    return {s: (math.log2(s) if s > 0 else zero_x) for s in sizes}
+
+
+def _xticks(sizes, every: int = 1) -> tuple[list[float], list[str]]:
+    """Ticks at 0 and at the powers of two inside the swept range, keeping every `every`-th power counted down
+    from the largest (narrow panels use 2: 0, 1, 4, 16, 64, 256). Other swept sizes are points without labels."""
+    xp = _xpos(sizes)
+    ticks, labels = [], []
+    if 0 in xp:
+        ticks.append(xp[0]); labels.append("0")
+    pos = [s for s in sizes if s > 0]
+    if pos:
+        lo, hi = math.ceil(math.log2(min(pos))), math.floor(math.log2(max(pos)))
+        for k in range(lo, hi + 1):
+            if (hi - k) % every == 0:
+                ticks.append(float(k)); labels.append(f"{2 ** k:g}")
+    return ticks, labels
+
+
+def _axis_break(ax, x0: float, x1: float):
+    """Two short slashes on the x axis between the 0 point and the first log2 point."""
+    xm = (x0 + x1) / 2
+    for dx in (-0.07, 0.07):
+        ax.plot([xm + dx - 0.06, xm + dx + 0.06], [-0.025, 0.025], transform=ax.get_xaxis_transform(),
+                color="black", lw=0.8, clip_on=False, zorder=5)
+
+
+def draw_panel(ax, g: pd.DataFrame, pt: pd.Series, title: str | None, left_label: bool, right_label: bool,
+               xlabel: bool = True, tick_every: int = 1, background: pd.DataFrame | None = None):
+    """Blue: KV DRAM traffic (GiB, left axis from 0). Red: total energy (J, right axis zoomed to the data).
+    Dotted line: knee. Open ring: energy minimum. background: another sweep of the same sizes, drawn behind
+    as thin dashed lines in the same colors (knee and minimum are marked for g only)."""
+    g = g.sort_values("sp_mib")
+    xp = _xpos(list(g["sp_mib"]))
+    x = g["sp_mib"].map(xp)
+    ax2 = ax.twinx()
+    both = [g] if background is None else [g, background]
+    if background is not None:
+        b = background.sort_values("sp_mib")
+        xb = b["sp_mib"].map(xp)
+        ax.plot(xb, b["dram_kv_gib"], color=BLUE, alpha=BG_ALPHA, lw=BG_LW, ls=BG_DASH, marker="o",
+                ms=BG_MS, zorder=2, clip_on=False)
+        ax2.plot(xb, b["energy_J"], color=RED, alpha=BG_ALPHA, lw=BG_LW, ls=BG_DASH, marker="s",
+                 ms=BG_MS - 0.5, zorder=2, clip_on=False)
+    ax.plot(x, g["dram_kv_gib"], color=BLUE, marker="o", ms=MS, lw=LW, zorder=3, clip_on=False)
+    ax2.plot(x, g["energy_J"], color=RED, marker="s", ms=MS - 0.5, lw=LW, zorder=3, clip_on=False)
+
+    knee = pt["knee_sp_mib"]
+    if pd.notna(knee):
+        ax.axvline(xp[knee], color=INK_2, lw=0.8, ls=(0, (2, 2)), zorder=1)
+        ax.text(xp[knee] + 0.12, 0.98, "knee", transform=ax.get_xaxis_transform(), fontsize=7, color=INK_2,
+                ha="left", va="top")
+    e_min = pt["energy_min_sp_mib"]
+    ax2.plot([xp[e_min]], [pt["energy_min_J"]], ls="none", marker="o", ms=MS + 5, mfc="none", mec=RED,
+             mew=0.9, zorder=4, clip_on=False)
+
+    ax.set_ylim(0, max(d["dram_kv_gib"].max() for d in both) * HEAD_BYTES)
+    lo, hi = min(d["energy_J"].min() for d in both), max(d["energy_J"].max() for d in both)
+    span = (hi - lo) or abs(hi) * 0.01 or 1.0
+    # zoomed (the change is a few percent of the total); extra room on top keeps the red line in the lower part
+    # of the panel, below where the blue line starts
+    ax2.set_ylim(lo - 0.3 * span, hi + 0.9 * span)
+    ax2.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]))
+    ax2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+
+    ticks, labels = _xticks(list(g["sp_mib"]), tick_every)
+    ax.set_xticks(ticks, labels)
+    ax.set_xlim(min(xp.values()) - 0.4, max(xp.values()) + 0.4)
+    if 0 in xp and len(xp) > 1:
+        _axis_break(ax, xp[0], min(v for s, v in xp.items() if s > 0))
+    if xlabel:
+        ax.set_xlabel(XLABEL)
+    if left_label:
+        ax.set_ylabel("KV DRAM traffic (GiB)", color=BLUE)
+    if right_label:
+        ax2.set_ylabel("Total energy (J)", color=RED)
+    ax.tick_params(axis="y", colors=BLUE)
+    ax2.tick_params(axis="y", colors=RED)
+    ax.spines["left"].set_color(BLUE)
+    ax2.spines["right"].set_color(RED)
+    for a in (ax, ax2):
+        a.spines["top"].set_visible(False)
+    ax2.spines["left"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.yaxis.grid(True, color=GRID, lw=0.6)
     ax.set_axisbelow(True)
+    if title:
+        ax.set_title(title, fontsize=8.5, pad=4)
+    return ax2
 
 
-def _xticks(sizes):
-    """Ticks at round sizes that don't collide on a linear axis: 0, then every 32 MiB step that was swept."""
-    top = max(sizes)
-    step = 32 if top <= 160 else 64
-    ticks = [0] + [s for s in range(step, int(top) + 1, step)]
-    if top not in ticks:
-        ticks.append(top)
-    return ticks
+def _legend_handles():
+    return [Line2D([], [], color=BLUE, marker="o", ms=MS, lw=LW, label="KV DRAM traffic"),
+            Line2D([], [], color=RED, marker="s", ms=MS - 0.5, lw=LW, label="Total energy"),
+            Line2D([], [], ls="none", marker="o", ms=MS + 5, mfc="none", mec=RED, mew=0.9,
+                   label="Energy minimum")]
 
 
-def plot_sweep(summary: pd.DataFrame, points: pd.DataFrame, path: Path, platforms: list[str],
-               subtitle_parts: list[str], knee_frac: float) -> Path:
-    """Two rows (KV DRAM GiB, energy J) x one column per platform. Each panel has its own y-scale:
-    the platforms differ in absolute energy, and the effect of the scratchpad is a few percent."""
-    n = len(platforms)
-    narrow = n == 1                       # one platform: wrap the subtitle and stack the legend
-    fig, axes = plt.subplots(2, n, figsize=(6.2 if narrow else 4.3 * n + 0.6, 7.4 if narrow else 6.6),
-                             sharex=True, squeeze=False)
-    gib = FuncFormatter(lambda v, _: f"{v:,.0f}")
-    joule = FuncFormatter(lambda v, _: f"{v:,.0f}")
-    for col, platform in enumerate(platforms):
-        g = summary[summary["platform"] == platform].sort_values("sp_mib")
-        pt = points[points["platform"] == platform].iloc[0]
-        x = g["sp_mib"].to_numpy()
-        ax_kv, ax_e = axes[0, col], axes[1, col]
-        knee = pt["knee_sp_mib"]
-        e_min_sp = pt["energy_min_sp_mib"]
+def _codec_compare_legend(fig, top: float = 1.0):
+    """Row 1: the measures; row 2: the codec sizing (legend fills column by column)."""
+    gray = "#444444"
+    kv = Line2D([], [], color=BLUE, marker="o", ms=MS, lw=LW, label="KV DRAM traffic")
+    en = Line2D([], [], color=RED, marker="s", ms=MS - 0.5, lw=LW, label="Total energy")
+    mn = Line2D([], [], ls="none", marker="o", ms=MS + 5, mfc="none", mec=RED, mew=0.9, label="Energy min.")
+    sr = Line2D([], [], color=gray, lw=LW, label="Codec at SRAM BW")
+    dr = Line2D([], [], color=gray, alpha=BG_ALPHA + 0.15, lw=BG_LW, ls=BG_DASH, label="Codec at DRAM BW")
+    blank = Line2D([], [], ls="none", label=" ")
+    # legend fills column by column: row 1 = the measures, row 2 = the codec sizing
+    fig.legend(handles=[kv, sr, en, dr, mn, blank], loc="upper center", bbox_to_anchor=(0.5, top), ncol=3,
+               frameon=False, handlelength=1.5, columnspacing=0.7, handletextpad=0.35, fontsize=6.5)
 
-        for ax, y, color in ((ax_kv, g["dram_kv_gib"], COLOR_KV), (ax_e, g["energy_J"], COLOR_ENERGY)):
-            _style(ax)
-            if pd.notna(knee):
-                ax.axvline(knee, color=INK_2, linestyle=(0, (4, 3)), linewidth=1.1, zorder=1)
-            if e_min_sp != knee:
-                ax.axvline(e_min_sp, color=INK_2, linestyle=(0, (1, 2.5)), linewidth=1.2, zorder=1)
-            ax.plot(x, y, color=color, linewidth=2, marker="o", markersize=5, markeredgecolor="white",
-                    markeredgewidth=1, zorder=3, solid_capstyle="round")
 
-        # KV panel: mark the knee on the curve, label it at the top of the dashed line
-        ax_kv.set_title(PLATFORM_LABELS.get(platform, platform), fontsize=11, color=INK, loc="left", pad=8)
-        ax_kv.yaxis.set_major_formatter(gib)
-        ax_kv.set_ylim(bottom=0)
-        if pd.notna(knee):
-            ky = pt["knee_dram_kv_gib"]
-            ax_kv.plot([knee], [ky], marker="o", markersize=11, markerfacecolor="none", markeredgecolor=INK,
-                       markeredgewidth=1.6, zorder=4)
-            ax_kv.annotate(f"knee {knee:g} MiB\n{ky:,.1f} GiB", xy=(knee, ky), xytext=(10, 18),
-                           textcoords="offset points", fontsize=8.5, color=INK, ha="left", va="bottom",
-                           bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="none", alpha=0.9), zorder=5)
-
-        # energy panel: mark the minimum on the curve
-        ey = pt["energy_min_J"]
-        ax_e.plot([e_min_sp], [ey], marker="o", markersize=11, markerfacecolor="none", markeredgecolor=INK,
-                  markeredgewidth=1.6, zorder=4)
-        lo, hi = g["energy_J"].min(), g["energy_J"].max()
-        pad = (hi - lo) * 0.18 or 1.0
-        ax_e.set_ylim(lo - pad, hi + pad)
-        ax_e.yaxis.set_major_formatter(joule)
-        # label in the panel's empty upper band (the curve only reaches the top at the sweep's ends), with a
-        # leader line to the ringed minimum, so no label box sits on top of the curve
-        label_x = 0.34 if e_min_sp <= 0.6 * x.max() else 0.06
-        ax_e.annotate(f"min {ey:,.1f} J at {e_min_sp:g} MiB\n{pt['energy_min_vs_smallest_pct']:+.1f}% vs {x.min():g} MiB",
-                      xy=(e_min_sp, ey), xytext=(label_x, 0.96), textcoords="axes fraction",
-                      fontsize=8.5, color=INK, ha="left", va="top", zorder=5,
-                      arrowprops=dict(arrowstyle="-", color=INK_2, linewidth=0.8, shrinkA=2, shrinkB=7))
-        ax_e.set_xlabel("Scratchpad size (MiB)", fontsize=9, color=INK_2)
-        ax_e.set_xticks(_xticks(x))
-        ax_e.set_xlim(-0.03 * x.max(), x.max() * 1.03)
-
-    axes[0, 0].set_ylabel("KV DRAM traffic (GiB)", fontsize=9.5, color=INK)
-    axes[1, 0].set_ylabel("Energy, all tasks (J)", fontsize=9.5, color=INK)
-    if narrow:
-        subtitle = "  |  ".join(subtitle_parts[:2]) + "\n" + "  |  ".join(subtitle_parts[2:])
-    else:
-        subtitle = "  |  ".join(subtitle_parts)
-    fig.suptitle("M1 scratchpad sweep, policy P", x=0.01, ha="left", fontsize=13, color=INK, y=0.995)
-    fig.text(0.01, 0.958, subtitle, ha="left", va="top", fontsize=8.5, color=INK_2, linespacing=1.4)
-    handles = [Line2D([], [], color=INK_2, linestyle=(0, (4, 3)), linewidth=1.1,
-                      label=f"knee: smallest size removing {knee_frac:.0%} of removable KV DRAM traffic"),
-               Line2D([], [], color=INK_2, linestyle=(0, (1, 2.5)), linewidth=1.2, label="energy minimum")]
-    fig.legend(handles=handles, loc="lower left", bbox_to_anchor=(0.01, 0.0), ncol=1 if narrow else 2,
-               frameon=False, fontsize=8.5, labelcolor=INK_2)
-    fig.tight_layout(rect=(0, 0.075 if narrow else 0.045, 1, 0.905 if narrow else 0.935))
+def plot_codec_compare(new: pd.DataFrame, new_pt: pd.Series, orig: pd.DataFrame, path: Path) -> Path:
+    """One CPU panel (3.4 in): solid = codec throughput sized to SRAM bandwidth, dashed = original codec
+    (sized to DRAM KV bandwidth). Knee and energy minimum are for the SRAM-sized codec."""
+    _paper_style()
+    fig, ax = plt.subplots(figsize=(3.4, 2.6))
+    draw_panel(ax, new, new_pt, None, left_label=True, right_label=True, background=orig)
+    _codec_compare_legend(fig)
+    fig.tight_layout(rect=(0, 0, 1, 0.87))
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=200, facecolor="white")
+    fig.savefig(path)
+    plt.close(fig)
+    return path
+
+
+def plot_codec_compare_stack(runs: list[tuple[str, pd.DataFrame, pd.Series, pd.DataFrame]], path: Path) -> Path:
+    """Panels stacked in one column (ACM sigconf column width): each platform's sweep with the codec sized to SRAM
+    bandwidth (solid) over the original DRAM-sized codec (dashed). runs = [(platform, new, new_pt, orig)]."""
+    _paper_style()
+    n = len(runs)
+    fig, axes = plt.subplots(n, 1, figsize=(COLUMN_IN, 0.55 + 2.05 * n), squeeze=False)
+    for i, (platform, new, pt, orig) in enumerate(runs):
+        ax = axes[i, 0]
+        draw_panel(ax, new, pt, None, left_label=True, right_label=True, xlabel=(i == n - 1), background=orig,
+                   tick_every=2)
+        title = PLATFORM_LABELS.get(platform, platform)
+        same = (orig.sort_values("sp_mib")["energy_J"].to_numpy() - new.sort_values("sp_mib")["energy_J"].to_numpy())
+        if abs(same).max() <= 1e-9 * new["energy_J"].abs().max():
+            title += " (both codec sizings identical: lines overlap)"     # dashed lines are fully hidden
+        ax.set_title(title, fontsize=8.5, pad=3)
+    _codec_compare_legend(fig)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.36 / (0.55 + 2.05 * n)), h_pad=0.8)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path)
+    plt.close(fig)
+    return path
+
+
+def plot_sweep(summary: pd.DataFrame, points: pd.DataFrame, path: Path, platforms: list[str]) -> Path:
+    """One panel per platform (7 in wide for several, 3.4 in for one), saved as a vector PDF."""
+    _paper_style()
+    n = len(platforms)
+    fig, axes = plt.subplots(1, n, figsize=(7.0, 2.35) if n > 1 else (3.4, 2.45), squeeze=False)
+    for i, (ax, p) in enumerate(zip(axes[0], platforms)):
+        g = summary[summary["platform"] == p]
+        pt = points[points["platform"] == p].iloc[0]
+        draw_panel(ax, g, pt, PLATFORM_LABELS.get(p, p) if n > 1 else None, left_label=(i == 0),
+                   right_label=(i == n - 1), xlabel=(n == 1), tick_every=2 if n > 1 else 1)
+    if n > 1:
+        fig.legend(handles=_legend_handles(), loc="upper center", ncol=3, frameon=False, bbox_to_anchor=(0.5, 1.0))
+        fig.tight_layout(rect=(0, 0.07, 1, 0.9), w_pad=1.6)
+        fig.supxlabel(XLABEL, fontsize=8, y=0.03)
+    else:
+        axes[0, 0].legend(handles=_legend_handles(), loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3,
+                          frameon=False, handlelength=1.4, columnspacing=0.8, handletextpad=0.4, fontsize=7)
+        fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path)
     plt.close(fig)
     return path
 
 
 ###################################################################################
 #   CLI
+
 ###################################################################################
+def run_codec_compare(traces: dict, sizes: list[float], a, summary: pd.DataFrame, out_dir: Path,
+                      platform: str = "cpu") -> tuple[pd.DataFrame, pd.Series, pd.DataFrame]:
+    """Re-sweep one platform with the hardware codec's throughput sized to SRAM bandwidth instead of DRAM KV
+    bandwidth: T_codec = T_codec_tuner * BW_kv / (b_og r) with T_codec_tuner = BW_SRAM / BW_kv gives
+    BW_SRAM / (b_og r). Writes <platform>_codec_compare.csv (both sizings). Returns (new rows, new points row,
+    original rows)."""
+    prm = load_params(platform, sp_bytes=MEBI, scenario=a.scenario)
+    tuner = prm.BW_SRAM / prm.BW_kv
+    rows, _ = run_sweep({platform: traces[platform]}, sizes, a.mode, scenario=a.scenario, sw_codec=False,
+                        fused_kernel=not a.no_fused, chunk=a.chunk, quiet=True,
+                        overrides={"T_codec_tuner": tuner})
+    new, new_pts = annotate_sweep(pd.DataFrame(rows), a.knee_frac)
+    orig = summary[summary["platform"] == platform]
+    both = pd.concat([orig.assign(codec_throughput="DRAM KV bandwidth (original)", T_codec_tuner=1.0),
+                      new.assign(codec_throughput="SRAM bandwidth", T_codec_tuner=tuner)], ignore_index=True)
+    csv = out_dir / CODEC_COMPARE_CSV.format(platform=platform)
+    both.to_csv(csv, index=False)
+    pt = new_pts.iloc[0]
+    print(f"\n{platform} with codec throughput = SRAM bandwidth (T_codec_tuner = {tuner:.3f}): knee "
+          f"{pt.knee_sp_mib:g} MiB, energy min {pt.energy_min_sp_mib:g} MiB ({pt.energy_min_J:,.1f} J, "
+          f"{pt.energy_min_vs_smallest_pct:+.2f}% vs 0 MiB). Wrote {csv}")
+    return new, pt, orig
+
+
 def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     ap = argparse.ArgumentParser(description="Sweep the M1 scratchpad size for policy P on every platform, "
                                              "write results/M1_sweep/ and plot to analysis/plots/.")
@@ -292,6 +416,8 @@ def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     ap.add_argument("--out-dir", default=str(OUT_DIR), help="CSV output folder (default results/M1_sweep)")
     ap.add_argument("--plot-dir", default=str(PLOT_DIR), help="plot folder (default analysis/plots)")
     ap.add_argument("--no-plots", action="store_true", help="write the CSVs only")
+    ap.add_argument("--no-codec-compare", action="store_true",
+                    help="skip the extra CPU sweep with the HW codec's throughput sized to SRAM bandwidth")
     ap.add_argument("--quiet", action="store_true", help="no per-run progress lines")
     a = ap.parse_args(argv)
 
@@ -324,16 +450,27 @@ def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     if not a.no_plots:
         p0 = Path(a.plot_dir)
-        codec = "SW codec" if a.sw_codec else "HW codec"
-        kernel = "no fused kernel" if a.no_fused else "fused kernel"
-        subtitle = [f"{a.mode} DRAM in tool gaps", a.scenario, f"{codec}, {kernel}, chunk {a.chunk}",
-                    "sums over all tasks of each platform's trace"]
-        order = list(points["platform"])
-        made = [plot_sweep(summary, points, p0 / f"{PLOT_NAME}.png", order, subtitle, a.knee_frac)]
+        present = list(points["platform"])
+        order = [p for p in PLATFORM_ORDER if p in present] + [p for p in present if p not in PLATFORM_ORDER]
+        made = [plot_sweep(summary, points, p0 / f"{PLOT_NAME}.pdf", order)]
         if len(order) > 1:
-            made += [plot_sweep(summary, points, p0 / f"{PLOT_NAME}_{p}.png", [p], subtitle, a.knee_frac)
-                     for p in order]
-        print(f"Wrote {len(made)} plots to {p0}")
+            made += [plot_sweep(summary, points, p0 / f"{PLOT_NAME}_{p}.pdf", [p]) for p in order]
+        print(f"Wrote {len(made)} plots to {p0}: " + ", ".join(m.name for m in made))
+
+    if "cpu" in traces and not a.no_codec_compare:
+        if a.sw_codec:
+            print("Skipping the codec comparison: it is for the hardware codec (drop --sw-codec).")
+        else:
+            runs = {p: run_codec_compare(traces, sizes, a, summary, out_dir, p)
+                    for p in CODEC_STACK_PLATFORMS if p in traces}
+            if not a.no_plots:
+                p0 = Path(a.plot_dir)
+                new, pt, orig = runs["cpu"]
+                made = [plot_codec_compare(new, pt, orig, p0 / f"{CODEC_COMPARE_PLOT}.pdf")]
+                if len(runs) == len(CODEC_STACK_PLATFORMS):
+                    made.append(plot_codec_compare_stack([(p, *runs[p]) for p in CODEC_STACK_PLATFORMS],
+                                                         p0 / f"{CODEC_STACK_PLOT}.pdf"))
+                print("Wrote " + ", ".join(str(m) for m in made))
     return summary, points
 
 

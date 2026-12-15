@@ -18,7 +18,7 @@ Run from the repo root:
 Outputs:
     results/codec_sweep/codec_sweep.csv              one row per (platform, r)
     analysis/plots/codec_sweep.pdf / .png             one panel per platform
-    analysis/plots/codec_sweep_igpu.pdf / .png        iGPU only, single-column size
+    analysis/plots/codec_sweep_4060.pdf / .png        RTX 4060 only, single-column size (SINGLE_PLATFORM)
 """
 
 import argparse
@@ -51,6 +51,7 @@ DESIGN_BITS = 4                              # q4_0, the format P uses elsewhere
 DEFAULT_SP_MIB = 64.0
 PLATFORM_LABELS = {"cpu": "CPU", "igpu": "iGPU", "4060": "RTX 4060"}
 PLATFORM_ORDER = ("cpu", "igpu", "4060")
+SINGLE_PLATFORM = "4060"                     # platform of the single-column figure
 # Axis headroom: both axes start at 0. The energy axis gets more headroom so the red line sits below the blue one
 # instead of on top of it (each line would otherwise be scaled to its own maximum and the markers would collide).
 HEAD_BYTES, HEAD_ENERGY = 1.12, 1.55
@@ -221,9 +222,11 @@ def main(argv=None) -> int:
     plots.mkdir(parents=True, exist_ok=True)
     df.round(6).to_csv(out / CSV_NAME, index=False)
     plot_all(df, plots / "codec_sweep")
-    if "igpu" in set(df["platform"]):
-        plot_one(df, "igpu", plots / "codec_sweep_igpu")
-    print(f"Wrote {out / CSV_NAME} and codec_sweep[.pdf/.png]{', codec_sweep_igpu[.pdf/.png]' if 'igpu' in set(df['platform']) else ''} in {plots}\n")
+    single = SINGLE_PLATFORM in set(df["platform"])
+    if single:
+        plot_one(df, SINGLE_PLATFORM, plots / f"codec_sweep_{SINGLE_PLATFORM}")
+    print(f"Wrote {out / CSV_NAME} and codec_sweep[.pdf/.png]"
+          f"{f', codec_sweep_{SINGLE_PLATFORM}[.pdf/.png]' if single else ''} in {plots}\n")
     print(df[["platform", "kv_format", "bits", "r", "kv_saved_GiB", "energy_saved_pct"]].round(3).to_string(index=False))
     return 0
 
