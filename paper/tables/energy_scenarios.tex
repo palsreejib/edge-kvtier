@@ -1,0 +1,33 @@
+% =====================================================================
+%  Table: which Table 2 column (low / nom / high) each energy scenario uses.
+%  File:  paper/tables/energy_scenarios.tex     Use: \input{tables/energy_scenarios}
+%  Source: model/constants.py SCENARIOS. [H] (float package) keeps it right here in the text.
+%  "DRAM bkg." (background) covers both the active and idle background rows of Table 2.
+% =====================================================================
+\begingroup
+\setlength{\intextsep}{6pt}   % less space above/below this in-text table
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{1.35pt}
+\caption{Table~\ref{tab:energy-params} column used by each energy scenario.}
+\label{tab:energy-scenarios}
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+Scenario &
+\begin{tabular}[b]{@{}c@{}}Arith.\\op\end{tabular} &
+\begin{tabular}[b]{@{}c@{}}SRAM\\acc.\end{tabular} &
+\begin{tabular}[b]{@{}c@{}}SRAM\\leak.\end{tabular} &
+\begin{tabular}[b]{@{}c@{}}DRAM\\acc.\end{tabular} &
+\begin{tabular}[b]{@{}c@{}}DRAM\\bkg.\end{tabular} &
+\begin{tabular}[b]{@{}c@{}}DRAM\\ret.\end{tabular} &
+\begin{tabular}[b]{@{}c@{}}Flash\\acc.\end{tabular} &
+\begin{tabular}[b]{@{}c@{}}Static\\pwr.\end{tabular} \\
+\midrule
+Pessimistic & high & high & high & low  & low  & low  & high & high \\
+Nominal     & nom  & nom  & nom  & nom  & nom  & nom  & nom  & nom  \\
+Optimistic  & low  & low  & low  & high & high & high & low  & low  \\
+\bottomrule
+\end{tabular}
+\end{table}
+\endgroup
