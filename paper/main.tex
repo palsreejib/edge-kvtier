@@ -361,7 +361,16 @@ D1 is where M3 acts. M3 gated the scratchpad in 68 of 91 gaps on the iGPU, 72 of
 \end{figure*}
 
 \subsection{Design Space Analysis}
-Fill me
+\input{figures/m1_sweep_codec_sram_cpu_igpu}
+Figure~\ref{fig:sp-sweep} shows the scratchpad size swept from 0 to 256~MiB. The KV DRAM traffic reduction knee and the minimum energy predict that \textbf{the ideal scratchpad size is 48--64~MiB} on the iGPU and RTX 4060. The scratchpad only saves energy on the CPU if the codec throughput is fast enough. We found that the CPU's codec throughput needs to be more than 27\% of the SRAM's bandwidth for a 64~MiB scratchpad to save energy. However, these results are dependent on context length. The traces we simulated had at most 2.5k context tokens, and a 64~MiB scratchpad can hold $\sim$2k Q4\_0 tokens. The KV DRAM reduction knee is where the SRAM stops removing traffic. The energy minimum is where the leakage energy starts to outweigh the savings provided by cutting DRAM accesses. These results point towards Equation~\ref{eq:sp-sizing} being the general sizing rule for our design, where $T_{max}$ is the largest number of tokens in the cache during an agent task, $b_{KV}$ is the FP16 KV bytes per token from Equation~\ref{eq:kvbytes}, and $r$ is the codec ratio. Total area and leakage energy of the scratchpad are likely the limiting factors when considering adding this mechanism to an SoC.
+
+\begin{equation}
+    SP \approx T_{max} \cdot b_{KV} \cdot r
+    \label{eq:sp-sizing}
+\end{equation}
+
+\input{figures/codec_sweep_4060}
+The other design space we explored is the codec's quantization ratio. Figure~\ref{fig:codec-sweep} shows the quantization bits being swept across 2--6 and 8, plus FP16 as a comparison. Compressing beyond Q4\_0 has diminishing returns on the GPUs, but on the CPU the energy savings increase by 1.4 percentage points from 4 bits to 2 bits.
 
 \subsection{Sensitivity Analysis}
 Fill me
