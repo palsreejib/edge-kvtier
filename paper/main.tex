@@ -373,7 +373,10 @@ Figure~\ref{fig:sp-sweep} shows the scratchpad size swept from 0 to 256~MiB. The
 The other design space we explored is the codec's quantization ratio. Figure~\ref{fig:codec-sweep} shows the quantization bits being swept across 2--6 and 8, plus FP16 as a comparison. Compressing beyond Q4\_0 has diminishing returns on the GPUs, but on the CPU the energy savings increase by 1.4 percentage points from 4 bits to 2 bits.
 
 \subsection{Sensitivity Analysis}
-Fill me
+\input{figures/energy_ranking_4060_active}
+Figure~\ref{fig:energy-ranking} shows the policies (baseline, proposed design, and ablations) ranked by energy for the RTX 4060 with DRAM gap mode set to awake across the three energy scenarios found in Table~\ref{tab:energy-scenarios}. The ranking is least energy on the left to most energy on the right. We ran this test on all platforms and for both DRAM gap modes (awake and pasr). Our model predicts that P always beats B1 across all energy scenarios and DRAM modes. The ranking is identical on the iGPU and only swaps once for the RTX 4060, where the swapped rankings have nearly identical energies. However, for the CPU, P$-$M1 uses 0.8--2.3\% less energy than P in the nominal and pessimistic scenarios and in both DRAM modes because the scratchpad saves no time and its leakage outweighs the savings.
+
+These results show that our conclusions hold over the range of energy constants we assumed. Our model predicted static power and DRAM background power were most of B1's energy (54--91\%) in the nominal and pessimistic scenarios, and 29--56\% of B1's energy in the optimistic scenario. Therefore, most of the time more energy savings came from reducing run time than from reducing bytes moved.
 
 
 \section{Related Works}
