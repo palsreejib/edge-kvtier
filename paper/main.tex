@@ -4,10 +4,10 @@
 %% \documentclass[sigconf, screen, review]{acmart}
 \documentclass[sigconf, screen]{acmart}
 
-%% Submission helpers (ISCA 2025): page numbers + confidentiality banner
+%% Print page numbers
 \settopmatter{printfolios=true}
 
-%% Rights block suppressed for anonymous review submission
+%% No ACM rights block or copyright notice (class report).
 \setcopyright{none}
 \acmConference[ECE 544]{Computer Systems Architecture}{Dec 17, 2026}{University of Washington}
 \acmYear{2026}
@@ -54,7 +54,7 @@
 \renewcommand{\shortauthors}{Sreejib Pal and Jack DeMeulemeester}
 
 \begin{abstract}
-AI agents are a powerful productivity tool typically run on cloud servers. Running them on local devices offers privacy, low latency, offline access, predictable cost, and right-sized models for the task. Edge systems-on-chip (SoCs) treat an agent’s workload, a growing prefix re-read every step and idle time during tool runs, as standard DRAM traffic, wasting energy and bandwidth. We model a memory tier for SoC agent workloads with three components: a scratchpad pinning the KV cache, a hardware codec keeping KV quantized in memory, and a policy that handles the KV cache during tool gaps. We compare against a DRAM prefix-cache baseline using real agent traces with Llama-3.2-3B across three edge platforms, calibrated against measured hardware. Our model predicts the tier removes $\sim$98\% of DRAM’s KV traffic beyond this baseline. With the AI model’s weights dominating traffic at our tested context lengths of up to 2.5k tokens, only $\sim$7\% of total DRAM traffic is cut compared to the baseline. Our model predicts the memory tier runs real agent traces 3–6\% faster and with 2–5.5\% less energy. Our project is available at \url{https://github.com/palsreejib/edge-kvtier}.
+AI agents are a powerful productivity tool typically run on cloud servers. Running them on local devices offers privacy, low latency, offline access, predictable cost, and right-sized models for the task. Edge systems-on-chip (SoCs) treat an agent’s workload, a growing prefix re-read every step and idle time during tool runs, as standard DRAM traffic, wasting energy and bandwidth. We model a memory tier for SoC agent workloads with three components: a scratchpad pinning the KV cache, a hardware codec keeping KV quantized in memory, and a policy that handles the KV cache during tool gaps. We compare against a DRAM prefix-cache baseline using real agent traces with Llama-3.2-3B across three edge platforms, calibrated against measured hardware. Our model predicts the tier removes $\sim$98\% of DRAM’s KV traffic beyond this baseline. With the AI model’s weights dominating traffic at our tested context lengths of up to 2.5k tokens, only $\sim$7\% of total DRAM traffic is cut compared to the baseline. Our model predicts the memory tier runs real agent traces 6.1--9.7\% faster and with 5.3--7.9\% less energy. Our project is available at \url{https://github.com/palsreejib/edge-kvtier}.
 \end{abstract}
 
 \maketitle
@@ -129,7 +129,7 @@ M3 chooses the option with the lowest predicted energy, using the same cost form
   E_{keep}   &= p_{ret}\, B\, \hat{g}, \nonumber\\
   E_{evict}  &= 2B\,(e_{DRAM} + e_{flash}) + (t_{fw} + t_{fr})\,P_{bg},
 \end{align}
-where $P_{bg}$ is the chip's static power plus the DRAM's active background power paid while data moves, $p_{ret}$ is the DRAM retention power per byte held, $e_{flash}$ is the flash energy per byte, $t_{refill}$ is the time to refill the scratchpad from DRAM, the remaining symbols are defined in Section~\ref{sec:impl}, and the factors of two cover moving the data out and back. EVICT is only allowed if the flash write and read times, $t_{fw} + t_{fr}$, fit in $\hat{g}$ with a 10\% margin, and DROP costs a full re-prefill of the context. Any option that would delay the next step is excluded, so M3 can never slow the agent down; this rules out DROP unless DRAM capacity forbids KEEP. If a gap ends before a reload finishes, add the remaining time to the next step's time to first token.
+where $P_{bg}$ is the chip's static power plus the DRAM's active background power paid while data moves, $p_{ret}$ is the DRAM retention power per byte held, $e_{flash}$ is the flash energy per byte, $t_{refill}$ is the time to refill the scratchpad from DRAM, the remaining symbols are defined in Section~\ref{sec:impl}, and the factors of two cover moving the data out and back. EVICT is only allowed if the flash write and read times, $t_{fw} + t_{fr}$, fit in $\hat{g}$ with a 10\% margin, and DROP costs a full re-prefill of the context. M3 excludes any D2 option whose predicted reload would not finish within the gap, so its DRAM-tier choice is never planned to delay the next step; this rules out DROP unless DRAM capacity forbids KEEP. If a gap ends earlier than predicted, the remaining reload time is added to the next step's time to first token. Gating is the exception: we do not check the scratchpad refill against this rule, because it takes only $\sim$1.4\,ms per gated gap, so GATE adds a small delay to the next step's TTFT, which Section~\ref{sec:res-ablation} quantifies.
 
 Whether KEEP costs anything depends on what DRAM does during a gap, so we evaluate two modes. In \emph{awake} mode, which matches our laptop's DDR5 SODIMMs~\cite{advantech_ddr5}, the whole DRAM stays in standby, and every policy pays its background power whether or not it holds KV, so KEEP is free ($p_{ret} = 0$). In \emph{pasr} mode, we assume an idealized partial-array self-refresh in which only the rows holding KV pay retention power, the most favorable case for EVICT.
 
@@ -138,7 +138,7 @@ Whether KEEP costs anything depends on what DRAM does during a gap, so we evalua
 
 \subsection{Implementation (analytical model)}
 \label{sec:impl}
-To implement the design, we use a calibrated analytical model because we are studying system-level trade-offs. Our results benefit from fast sweeps using many traces because they look at relative rankings and a knee location. For all attention computations, we chose to not include softmax and online rescaling in flash attention computations in the model since they are small next to the matrix math. Another assumption shared across the model is that the model treats every KV and weight byte not in our scratchpad as a DRAM access using fitted bandwidths in Table~\ref{tab:platform-params}. The only exception is our model using cache hits for the CPU with a software codec because charging the CPU's per-row KV re-reads to DRAM fitted prefill well but had 3$\times$ higher held-out error on average and up to 15.7\% decode error at an 8k-token context. Lastly, M1 and M2 are modeled per chunk: instead of processing a long context all in one go, llama.cpp breaks it into 512-token chunks that run back to back through the compute cores. Decode is run as a chunk with only one token. Next, we will break down the core parts.
+To implement the design, we use a calibrated analytical model because we are studying system-level trade-offs. A fast model lets us run every policy, platform, energy scenario, and sweep point on our three recorded traces, and our conclusions rest on relative rankings and a knee location rather than absolute cycle counts. For all attention computations, we chose to not include softmax and online rescaling in flash attention computations in the model since they are small next to the matrix math. Another assumption across the model is that it treats every KV and weight byte not in our scratchpad as a DRAM access, using the fitted bandwidths in Table~\ref{tab:platform-params}. The only exception is our model using cache hits for the CPU with a software codec because charging the CPU's per-row KV re-reads to DRAM fitted prefill well but had 3$\times$ higher held-out error on average and up to 15.7\% decode error at an 8k-token context. Lastly, M1 and M2 are modeled per chunk: instead of processing a long context all at once, llama. cpp breaks it into 512-token chunks that run back-to-back through the compute cores.cpp breaks it into 512-token chunks that run back-to-back through the compute cores. Decode is run as a chunk with only one token. Next, we will break down the core parts.
 
 \noindent\textbf{M1 Model:}
 Per chunk, M1's model calculates the total number of bytes written to and read from the scratchpad and DRAM, time to move chunks using KV bandwidths in Table~\ref{tab:platform-params} and the SRAM bandwidth in Table~\ref{tab:energy-params}, and energy of the bytes moved. The time calculations do not include travel latency.
@@ -195,7 +195,7 @@ A sensitivity sweep using the different energy scenarios tests whether our model
 
 Our proposed design policy, P, combines M1--M3 with the settings above. It is tested against baselines B0 and B1. B0, the naive lower bound, re-prefills the full context every step. B1 is the primary baseline, using prefix caching of FP16 KV entries. To fairly compare against P, we apply the same gap energy rules to B1 and P in both awake and pasr modes. B1 reflects current practice since llama.cpp’s prompt cache keeps the prefix KV in DRAM. Our ablations, P$-$M1, P$-$M2, and P$-$M3, each remove one mechanism to measure its individual impact. P$-$M3 forces RETAIN and KEEP in every gap to match B1’s gap behavior.
 
-We report four metrics per trace: total and KV-only DRAM traffic, average TTFT, total prefill and decode time, and total energy, with percentages comparing P to B1. DRAM traffic determines bandwidth contention and memory energy. TTFT is the delay a user sees after each tool call
+We report five metrics per trace, with percentages comparing P to B1: total DRAM traffic, KV-only DRAM traffic, average TTFT, total prefill and decode time, and total energy. DRAM traffic determines bandwidth contention and memory energy, and the KV-only share shows how much of it the tier can address. TTFT is the delay a user sees after each tool call before the agent's next step begins; it includes prefill and any reload or scratchpad refill that M3 leaves exposed. Prefill and decode time together give the time the agent spends computing, excluding tool gaps, which every policy shares. Total energy includes the energy spent during tool gaps, so it captures both the time a policy saves and the data movement it avoids.
 
 
 \subsection{Benchmarks}
@@ -210,7 +210,8 @@ We used \texttt{llama-bench} for two tests: \texttt{pp512}, which times prefill 
 \caption{Measured platforms (llama.cpp b11889, Llama-3.2-3B Q4\_K\_M, FP16 KV). Effective bandwidth is decode rate at depth 0 times the 2.01\,GB of weights.}
 \label{tab:platform}
 \centering
-\small
+\footnotesize
+\setlength{\tabcolsep}{3pt}
 \begin{tabular}{lrrrr}
 \toprule
 Platform & Eff. BW & Decode $d{=}0$ & Decode $d{=}8$k & Slowdown \\
@@ -240,7 +241,8 @@ Three choices keep the traces faithful to the memory behavior we model. The prom
 \caption{Recorded agent traces (10 HotpotQA tasks per platform, Q4\_0 KV).}
 \label{tab:traces}
 \centering
-\small
+\footnotesize
+\setlength{\tabcolsep}{3pt}
 \begin{tabular}{lrrr}
 \toprule
  & iGPU & RTX 4060 & CPU \\
@@ -250,9 +252,9 @@ Tasks reaching 16-step cap   & 5     & 4     & 6     \\
 Correct answers              & 1     & 0     & 0     \\
 Context at step 1 (tokens)   & 805   & 805   & 805   \\
 Max.\ context (tokens)       & 2{,}507 & 2{,}078 & 2{,}241 \\
-Mean prefilled / generated per step & 63 / 40 & 60 / 33 & 60 / 34 \\
-Median / max.\ tool gap (s)  & 0.43 / 5.29 & 0.52 / 1.07 & 0.54 / 3.62 \\
-Decode / prefill / gap time (\%) & 73 / 14 / 13 & 36 / 25 / 39 & 59 / 26 / 15 \\
+Prefill/decode tokens per step & 63/40 & 60/33 & 60/34 \\
+Median/max.\ tool gap (s)  & 0.43/5.29 & 0.52/1.07 & 0.54/3.62 \\
+Decode/prefill/gap time (\%) & 73/14/13 & 36/25/39 & 59/26/15 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -296,7 +298,7 @@ To calibrate our base model, we calculated the error between the model’s predi
 
 The first considerable error is the agent trace error caused by llama-server overhead not included in our analytical model. The agent trace error in parentheses factors in fitted constants for the overhead, which is fixed software work (per-request handling, graph building, kernel launches, sampling and streaming) that has a constant cost per step for prefill and per generated token for decode. The overhead does not undermine our results because an SoC with our memory tier would still pay the overhead. The neglected cost is the same under every configuration and cancels out in comparisons against B1 for absolute savings; percentage savings would be slightly smaller if the cost were included. The other considerable error is the iGPU’s max error of 18.8\% for a held-out Q4\_0 prefill with an 8k-token context. Our model over-predicts Q4\_0 prefill at long contexts on the iGPU. We believe that flash attention re-reads KV for each block of query rows, something that our model does not capture. Our measured traces reach at most $\sim$2.5k tokens, where the relevant error is $\sim$12\%. However, since the prefill time is the same for B1 and P on the iGPU, the error shifts their results together and doesn’t change the absolute savings we found.
 
-\section{Evaluation Results}
+\section{Evaluation Results} \label{sec:results}
 
 \subsection{Overall Performance}
 \label{sec:res-overall}
@@ -308,7 +310,8 @@ Table~\ref{tab:overall} compares the naive baseline B0, the prefix-cache baselin
 \caption{Overall results per trace (64\,MiB scratchpad, hardware codec, nominal energy, DRAM awake in gaps). Percentages are relative to B1.}
 \label{tab:overall}
 \centering
-\small
+\footnotesize
+\setlength{\tabcolsep}{3pt}
 \begin{tabular}{llrrrrr}
 \toprule
  & & Time & Energy & DRAM & KV DRAM & Avg.\ TTFT \\
@@ -375,7 +378,8 @@ Table~\ref{tab:ablation} removes one mechanism at a time from P. P$-$M1 has no s
 \caption{Ablations: energy and time saved vs.\ B1 (\%), and KV DRAM traffic removed vs.\ B1 (\%). Same settings as Table~\ref{tab:overall}.}
 \label{tab:ablation}
 \centering
-\small
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
 \begin{tabular}{lrrrrrr}
 \toprule
  & \multicolumn{2}{c}{iGPU} & \multicolumn{2}{c}{RTX 4060} & \multicolumn{2}{c}{CPU} \\
@@ -388,7 +392,8 @@ P$-$M2       & 2.08 & 3.44 & 1.99 & 2.62 & 3.70 & 5.59 \\
 P$-$M3       & 7.22 & 8.90 & 5.22 & 6.18 & 7.87 & 9.79 \\
 P (oracle)   & 7.31 & 8.86 & 5.35 & 6.08 & 7.92 & 9.74 \\
 \midrule
-\multicolumn{7}{l}{KV DRAM traffic removed: P 98.5--99.1, P$-$M1 71.9, P$-$M2 38.1--43.1} \\
+% \multicolumn{7}{l}{KV DRAM traffic removed: P 98.5--99.1, P$-$M1 71.9, P$-$M2 38.1--43.1} \\
+\multicolumn{7}{l}{KV DRAM removed (\%): P 98.5--99.1, P$-$M1 71.9, P$-$M2 38--43} \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -396,11 +401,11 @@ P (oracle)   & 7.31 & 8.86 & 5.35 & 6.08 & 7.92 & 9.74 \\
 
 \textbf{M2 contributes the most.} Removing the codec costs the most on every platform, cutting P's energy saving from 5.3--7.9\% to 2.0--3.7\%. M1 and M2 are complementary rather than additive. The codec alone (P$-$M1) removes exactly 71.9\% of KV DRAM traffic, which is $1 - r$ for Q4\_0. The scratchpad alone (P$-$M2) removes only 38--43\%, because in FP16 64\,MiB holds just $\sim$585 tokens, less than the 805-token context of the first step. Together, the codec makes the scratchpad hold almost the whole context, and KV traffic falls by 98.5--99.1\%.
 
-\textbf{M1 loses energy on the CPU.} On the iGPU and RTX 4060, M1 adds 1.2 points of energy saving on top of the codec. On the CPU, P$-$M1 saves more energy than P under nominal constants (8.66\% versus 7.89\%), and its run time is identical to P$-$M3's. On the CPU, weight matmuls and attention run one after the other, and once the KV moves on chip, the hardware codec, which we size to keep pace with DRAM, sets the time of the KV phase instead of the DRAM. Moving KV into the scratchpad therefore saves no time on the CPU; it only replaces DRAM accesses with cheaper SRAM accesses, saving 7.8\,J, while 64\,MiB of SRAM leaks 19.4\,J over the run. This agrees with our benchmarks (Section~\ref{sec:bench}), where the CPU's cost of context was compute rather than memory: a memory tier helps where KV reads are limited by memory, and the scratchpad is not worth its leakage elsewhere.
+\textbf{M1 loses energy on the CPU.} On the iGPU and RTX 4060, M1 adds 1.2 points of energy saving on top of the codec. On the CPU, P$-$M1 beats P on both energy (8.66\% versus 7.89\%) and time (9.79\% versus 9.74\%), since it skips the 139\,ms of scratchpad refills. On the CPU, weight matmuls and attention run one after the other, and once the KV moves on chip, the hardware codec, which we size to keep pace with DRAM, sets the time of the KV phase instead of the DRAM. Moving KV into the scratchpad therefore saves no time on the CPU; it only replaces DRAM accesses with cheaper SRAM accesses, saving 7.8\,J, while 64\,MiB of SRAM leaks 19.4\,J over the run. This agrees with our benchmarks (Section~\ref{sec:bench}), where the CPU's context cost was compute rather than memory: a memory tier helps when KV reads are memory-bound, and the scratchpad is not worth its leakage elsewhere.
 
 \textbf{M3 never moves the KV off chip.} Figure~\ref{fig:m3} shows every gap decision. On all three traces and in both DRAM modes, D2 chose KEEP in every gap: M3 never evicted to flash and never dropped the KV. This is not a timing limit. Saving and reloading a $\sim$2{,}000-token Q4\_0 cache ($\sim$65\,MB) takes $\sim$0.11\,s with our measured flash rates, which fits in 81--89\% of the measured gaps. EVICT loses on energy. In awake mode, holding KV in DRAM costs nothing beyond the background power every policy pays, so KEEP is free and EVICT can never win. In pasr mode, keeping 65\,MB costs $\sim$1.5\,mW, while a round trip to flash costs $\sim$0.73\,J, mostly chip and DRAM background power during the transfer, so EVICT only pays off for gaps longer than $\sim$8 minutes. DROP would add a full re-prefill to the next step, which our zero-slack rule forbids. Tools that run for minutes, such as code execution or a human in the loop, or several agents competing for DRAM capacity, are the cases where D2 would matter.
 
-D1 is where M3 acts. M3 gated the scratchpad in 68 of 91 gaps on the iGPU, 72 of 87 on the RTX 4060 and 53 of 99 on the CPU, since the median gap is close to the $\sim$0.4\,s break-even (Section~\ref{sec:m3}). Compared with P$-$M3, gating cuts gap energy by 2.1\,J (8\%) on the iGPU in awake mode and by 67\% in pasr mode, where the scratchpad's leakage is a larger share of a much smaller gap energy. Gating has a cost in latency, since every refill delays the next step: the refills add 98\,ms in total to the iGPU run, 39\,ms to the RTX 4060 and 139\,ms to the CPU, $\sim$1.4\,ms per gated gap. The net effect of M3 on total energy is therefore 0.03--0.13\%, because tool gaps are short and the gap energy that M3 can change is small next to the energy spent computing. The EWMA predictor is not the limit: P with the oracle changes the gate decisions in 4--5 gaps per trace and the total energy by at most 0.4\,J.
+D1 is where M3 acts. M3 gated the scratchpad in 68 of 91 gaps on the iGPU, 72 of 87 on the RTX 4060 and 53 of 99 on the CPU, since the median gap is close to the $\sim$0.4\,s break-even. Compared with P$-$M3, gating cuts gap energy by 2.1\,J (8\%) on the iGPU in awake mode and by 67\% in pasr mode, where the scratchpad's leakage is a larger share of a much smaller gap energy. Gating has a cost in latency, since every refill delays the next step: the refills add 98\,ms in total to the iGPU run, 39\,ms to the RTX 4060 and 139\,ms to the CPU, $\sim$1.5\,ms per gated gap on average. The net effect of M3 on total energy is therefore 0.03--0.13\%, because tool gaps are short and the gap energy that M3 can change is small next to the energy spent computing. The EWMA predictor is not the limit: P with the oracle changes the gate decisions in 4--5 gaps per trace and the total energy by at most 0.4\,J.
 
 % \begin{figure}[t]
 % \centering
@@ -446,11 +451,11 @@ These results show that our conclusions hold over the range of energy constants 
 \label{sec:related}
 \textbf{KV reuse for agents and serving.} Prefix reuse is the established software answer to an agent's repeated context: PagedAttention shares KV in fixed-size pages~\cite{kwon2023pagedattention}, SGLang's RadixAttention reuses cached prefixes across calls~\cite{zheng2024sglang}, and llama.cpp's prompt cache, which our harness uses, keeps a slot's prefix between requests~\cite{llamacpp}. On edge devices, Shkolnikov restores each agent's Q4 KV from disk instead of re-prefilling it, cutting time to first token by up to 136$\times$ and fitting $\sim$4$\times$ more agents in memory~\cite{shkolnikov2026agent}. Our traces agree that prefix reuse is the largest gain: B0 to B1 removes 10--11$\times$ of the prefill work, more than any mechanism we add. M3 is also consistent with Shkolnikov's findings: restoring KV always beats recomputing it, and storage pays under capacity pressure, not in a single agent's sub-second gaps. We ask what a hardware tier can still remove below such a cache, which is why B1 is our baseline.
 
-\textbf{KV cache quantization.} KIVI quantizes KV to 2 bits without fine-tuning~\cite{liu2024kivi}, Shkolnikov reports at most a $\sim$3\% perplexity change for Q4 KV~\cite{shkolnikov2026agent}, and Oaken adds dedicated quantization hardware for batched serving~\cite{kim2025oaken}. Our results support moving the codec into hardware: software Q4\_0 cut KV bytes by 72\% but reduced context time by only 24--29\% on the GPUs, and the hardware codec was P's largest contributor; without it, P's energy saving falls from 5.3--7.9\% to 2.0--3.7\%. Going below 4 bits still helps the CPU (1.4 more points at 2 bits) but helps the GPUs little. Unlike Oaken, our codec sits in an edge SoC's memory path, where its main value is letting a 64\,MiB scratchpad hold nearly the whole context.
+\textbf{KV cache quantization.} KIVI quantizes KV to 2 bits without fine-tuning~\cite{liu2024kivi}, Shkolnikov reports at most a $\sim$3\% perplexity change for Q4 KV~\cite{shkolnikov2026agent}, and Oaken adds dedicated quantization hardware for batched serving~\cite{kim2025oaken}. Our results support moving the codec into hardware: software Q4\_0 cut KV bytes by 72\% but reduced context time by only 24--29\% on the GPUs, and the hardware codec was P's largest contributor; without it, P's energy saving falls from 5.3--7.9\% to 2.0--3.7\%. Going below 4 bits still helps the CPU (1.4 more points at 2 bits, not shown) but helps the GPUs little. Unlike Oaken, our codec sits in an edge SoC's memory path, where its main value is letting a 64\,MiB scratchpad hold nearly the whole context.
 
 \textbf{Characterizing LLM inference.} Roofline analysis~\cite{williams2009roofline} and IO-aware attention~\cite{dao2022flashattention} frame inference by the bytes it moves. Wang et al.\ trace prefill and decode behavior on GPUs to microarchitectural causes~\cite{wang2025characterization}, and Hydra times the two phases separately across three Jetson generations, finding that quantization reduces memory traffic and energy without monotonically reducing predicted power~\cite {taherin2026hydra}. We reproduce this phase split: a bandwidth-only model predicts RTX 4060 decode within 2.3\%, while prefill, limited by compute, leaves TTFT unchanged under our tier. The roofline also explains our headline result: per decoded token, the KV matches the 2.01\,GB of weights only at $\sim$17.5k FP16 or $\sim$62k Q4\_0 tokens, so at our $\le$2.5k-token contexts, removing 98.5--99.1\% of KV traffic removes only $\sim$7\% of the total. Like Hydra, we find that energy does not follow traffic: most of P's savings come from finishing sooner. Where these studies characterize hardware, we use the same view to cost a mechanism.
 
-\textbf{On-chip memory, flash tiers and energy.} A DRAM access costs far more energy than an SRAM access~\cite{horowitz2014energy, jouppi2021tpuv4i}, and avoiding such overheads is where specialized hardware gets most of its efficiency~\cite{dally2020dsa}. Stacked SRAM of 64\,MB already ships~\cite{wuu2022vcache}, and LLM in a flash uses flash as a capacity tier for weights~\cite{alizadeh2024flash}. Per byte, our scratchpad saves what this work predicts, but leakage sets its size; energy is lowest at 48--64\,MiB, and it outweighs its savings on the CPU; flash pays for KV only for minute-scale gaps or under DRAM pressure. We combine the three into one agent-aware tier with the sizing rule $SP \approx T_{max} \cdot b_{KV} \cdot r$.
+\textbf{On-chip memory, flash tiers and energy.} A DRAM access costs far more energy than an SRAM access~\cite{horowitz2014energy, jouppi2021tpuv4i}, and avoiding such overheads is where specialized hardware gets most of its efficiency~\cite{dally2020dsa}. Stacked SRAM of 64\,MB already ships~\cite{wuu2022vcache}, and LLM in a flash uses flash as a capacity tier for weights~\cite{alizadeh2024flash}. Per byte, our scratchpad saves what this work predicts, but its leakage sets its size: energy is lowest at 48--64\,MiB, and on the CPU the leakage outweighs the savings. Flash pays for KV only for minute-scale gaps or under DRAM pressure. We combine the three into one agent-aware tier with the sizing rule $SP \approx T_{max} \cdot b_{KV} \cdot r$.
 
 
 \section{Limitations}
@@ -463,7 +468,7 @@ These results show that our conclusions hold over the range of energy constants 
 
 \textbf{One machine stands in for an edge SoC.} Every constant comes from one laptop using llama.cpp's CPU and Vulkan backends. Its iGPU shares DDR5 SODIMMs rather than LPDDR, it has no NPU, and its DRAM lacks partial-array self-refresh, so our pasr mode is idealized. The model also omits llama-server's per-request overhead and over-predicts iGPU Q4\_0 prefill by up to 18.8\% at 8k tokens ($\sim$12\% at our trace lengths). Because these errors shift B1 and P together, they affect absolute times more than the comparisons between policies.
 
-\textbf{M3 rests on idealized gap behavior.} We assume that a gated scratchpad leaks nothing and wakes instantly, that transfers during a gap do not contend with compute, that laptop tool latencies carry over to an SoC, that each tier moves all of its KV or none, and that flash does not wear out. Our flash rates also come from llama.cpp's software path, far below the drive's rating. None of these assumptions decided an outcome, because D2 never left KEEP. Only gating is exposed: a real wake-up latency would add to the $\sim$1.4\,ms refill each gate already costs.
+\textbf{M3 rests on idealized gap behavior.} We assume that a gated scratchpad leaks nothing and wakes instantly, that transfers during a gap do not contend with compute, that laptop tool latencies carry over to an SoC, that each tier moves all of its KV or none, and that flash does not wear out. Our flash rates also come from llama.cpp's software path, far below the drive's rating. None of these assumptions decided an outcome, because D2 never left KEEP. Only gating is exposed: a real wake-up latency would add to the $\sim$1.5\,ms refill each gate already costs.
 
 \subsection{Setbacks and What They Suggest}
 \textbf{Our workload is too short for the KV to dominate.} Our traces reach at most 2{,}507 tokens, where the KV is $\sim$8\% of DRAM traffic, so the tier's $\sim$7\% cut in total traffic is bounded by the workload rather than the design (Section~\ref{sec:related}). We planned to replay the traces with longer contexts but did not; this would have been the most direct next test of the tier.
@@ -476,7 +481,7 @@ These results show that our conclusions hold over the range of energy constants 
 Agent workloads on edge SoCs are treated as standard DRAM traffic, which wastes battery energy and DRAM bandwidth. Our design introduced a new memory tier with a scratchpad to hold the KV cache, a hardware codec to compress KV entries, and a tier controller to manage the KV cache during tool gaps. Our model predicts that the tier reduces KV DRAM traffic by 98.5--99.1\%, saves 5.3--7.9\% energy, and saves 6.1--9.7\% time compared with llama.cpp's prefix caching. At our context lengths (max $\sim$2.5k tokens), the weights dominate DRAM traffic, so most energy savings come from finishing tasks sooner rather than moving fewer bytes. We expect gains to grow with context length since KV entries become a larger share of DRAM traffic. In the future we would like to investigate longer contexts, multi-agent workloads, and an RTL implementation.
 
 \section{Artifacts}
-All code, measurements and traces are available at \url{https://github.com/palsreejib/edge-kvtier}. The repository contains: the ReAct agent harness used to record traces (\texttt{agent/}); the raw \texttt{llama-bench} and slot save/restore measurements (\texttt{bench/results/raw/}); the recorded agent traces for all three platforms (\texttt{traces/raw/}); the analytical model, platform fitting and trace simulator (\texttt{model/}), with unit tests (\texttt{tests/}); and the scripts that produce every table and figure in Section~5 (\texttt{analysis/}), with their outputs in \texttt{results/}. After installing dependencies with \texttt{uv sync}, \texttt{python -m model.platform\_fit} refits the constants in Table~\ref{tab:platform-params} and writes the calibration errors in Table~\ref{tab:calibration}; \texttt{analysis/run\_all.py} reproduces the overall results and ablations; and \texttt{scratchpad\_sweep.py}, \texttt{codec\_sweep.py} and \texttt{energy\_robustness.py} reproduce Figures~\ref{fig:sp-sweep}, \ref{fig:codec-sweep} and \ref{fig:energy-ranking}. All measurements used llama.cpp build b11889 and Llama-3.2-3B-Instruct Q4\_K\_M.
+All code, measurements, and traces are available at \url{https://github.com/palsreejib/edge-kvtier}. The repository contains: the ReAct agent harness used to record traces (\path{agent/}); the raw \texttt{llama-bench} and slot save/restore measurements (\path{bench/results/raw/}); the recorded agent traces for all three platforms (\path{traces/raw/}); the analytical model, platform fitting and trace simulator (\path{model/}), with unit tests (\path{tests/}); and the scripts that produce every table and figure in Section~\ref{sec:results} (\path{analysis/}), with their outputs in \path{results/}. After installing dependencies with \texttt{uv sync}, \texttt{python -m}~\path{model.platform_fit} refits the constants in Table~\ref{tab:platform-params} and writes the calibration errors in Table~\ref{tab:calibration}; \path{analysis/run_all.py} reproduces the overall results and ablations; and \path{scratchpad_sweep.py}, \path{codec_sweep.py} and \path{energy_robustness.py} reproduce Figures~\ref{fig:sp-sweep}, \ref{fig:codec-sweep} and \ref{fig:energy-ranking}. All measurements used llama.cpp build b11889 and Llama-3.2-3B-Instruct Q4\_K\_M.
 
 %% ---------------------------------------------------------------------
 %% CITATIONS: write \cite{key} in the text (prints [n]). Several: \cite{a,b}.
