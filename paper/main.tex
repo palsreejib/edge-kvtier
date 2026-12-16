@@ -20,6 +20,16 @@
 \usetikzlibrary{arrows.meta, calc, decorations.pathreplacing}
 \graphicspath{{figures/}{../analysis/plots/}}
 
+
+% Tighter space between floats and text
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dblfloatsep}{8pt plus 2pt minus 2pt}
+% Leave leftover space at the column bottom instead of between paragraphs
+\raggedbottom
+
 \begin{document}
 
 \title{An Agent-Aware Memory Tier for Edge SoCs}
@@ -242,28 +252,41 @@ Context at step 1 (tokens)   & 805   & 805   & 805   \\
 Max.\ context (tokens)       & 2{,}507 & 2{,}078 & 2{,}241 \\
 Mean prefilled / generated per step & 63 / 40 & 60 / 33 & 60 / 34 \\
 Median / max.\ tool gap (s)  & 0.43 / 5.29 & 0.52 / 1.07 & 0.54 / 3.62 \\
+Decode / prefill / gap time (\%) & 73 / 14 / 13 & 36 / 25 / 39 & 59 / 26 / 15 \\
 \bottomrule
 \end{tabular}
 \end{table}
 \endgroup
 
-Table~\ref{tab:traces} summarizes the traces. Although decoding is deterministic, the backends' numerics differ enough that the three runs diverge after their first steps, so we simulate each platform on its own trace. A 3B model is a weak multi-hop agent: only one of thirty task runs reached the correct answer, and 4--6 tasks per platform used all 16 steps. We still consider the traces valid memory workloads, since what the simulator consumes is the shape of the loop (context growth, reuse and gap lengths), not whether the answer was right. Failed tasks are, if anything, the longer ones, so they stress the KV cache more. Figure~\ref{fig:timepies} shows where the measured time went. Decode dominates on the CPU and iGPU, and tool gaps take 13--39\% of each run, which is the idle time M3 works with.
+Table~\ref{tab:traces} summarizes the traces. Although decoding is deterministic, the backends' numerics differ enough that the three runs diverge after their first steps, so we simulate each platform on its own trace. A 3B model is a weak multi-hop agent: only one of thirty task runs reached the correct answer, and 4--6 tasks per platform used all 16 steps. We still consider the traces valid memory workloads, since what the simulator consumes is the shape of the loop (context growth, reuse and gap lengths), not whether the answer was right. Failed tasks are, if anything, the longer ones, so they stress the KV cache more. The last row of Table~\ref{tab:traces} shows where the measured time went: decode dominates on the iGPU and CPU, and tool gaps take 13--39\% of each run, which is the idle time M3 works with.
 
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.85\textwidth]{time_pies.png}
-\caption{Measured split of each platform's agent run into decode, prefill and tool gaps, summed over all steps of its trace.}
-\label{fig:timepies}
-\end{figure*}
+% \begin{figure*}[t]
+% \centering
+% \includegraphics[width=0.85\textwidth]{time_pies.png}
+% \caption{Measured split of each platform's agent run into decode, prefill and tool gaps, summed over all steps of its trace.}
+% \label{fig:timepies}
+% \end{figure*}
 
 The simulator replays a trace one row at a time under a chosen policy (Section~\ref{sec:configs}). For step $k$ it first sets the number of reused tokens,
+% \begin{equation}
+%   R_k =
+%   \begin{cases}
+%     0 & \text{first step, policy B0, or KV dropped by M3}\\
+%     \texttt{cached\_tokens}_k & \text{otherwise,}
+%   \end{cases}
+% \end{equation}
+
 \begin{equation}
   R_k =
   \begin{cases}
-    0 & \text{first step, policy B0, or KV dropped by M3}\\
-    \texttt{cached\_tokens}_k & \text{otherwise,}
+    0 & \begin{tabular}[t]{@{}l@{}}
+          first step, policy B0, or\\
+          KV dropped by M3
+        \end{tabular} \\[1.2em]
+    \mathrm{cached\_tokens}_k & \text{otherwise.}
   \end{cases}
 \end{equation}
+
 then prefills $P_{new} = \max(1,\ \texttt{ctx\_tokens}_k - R_k)$ tokens on top of $T = \texttt{ctx\_tokens}_k - P_{new}$ cached tokens. Prefill runs in chunks of $c = 512$ tokens, matching llama.cpp's micro-batch, and decode runs $\texttt{out\_tokens}_k - 1$ single-token passes, since the first generated token comes out of prefill. For each chunk the simulator calls M1 for the bytes read and written at each memory level, adds the weight traffic, calls M2 for the codec cost, adds the model's compute, and combines them into a time and an energy as described in Section~\ref{sec:impl}. After each step except the last of a task, it asks M3 for a gap decision and charges it with the actual gap when the next step is costed. Because the token counts come from the trace, every policy processes the same agent behavior, and differences between policies come only from where the KV lives and in what format.
 
 \subsection{Model Calibration and Validation}
@@ -313,18 +336,34 @@ Table~\ref{tab:overall} compares the naive baseline B0, the prefix-cache baselin
 \end{table}
 \endgroup
 
-\begin{figure*}[t]
+% \begin{figure*}[t]
+% \centering
+% \includegraphics[width=\textwidth]{traffic_bars_igpu.png}
+% \caption{iGPU trace: total DRAM traffic split into weights and KV, KV DRAM traffic alone, total time and total energy for the baselines, P and its ablations.}
+% \label{fig:traffic}
+% \end{figure*}
+
+\begin{figure}[H]
 \centering
-\includegraphics[width=\textwidth]{traffic_bars_igpu.png}
-\caption{iGPU trace: total DRAM traffic split into weights and KV, KV DRAM traffic alone, total time and total energy for the baselines, P and its ablations.}
+\includegraphics[width=0.9\columnwidth, trim=0 18 918 45, clip]{traffic_bars_igpu.png}
+\caption{iGPU trace: total DRAM traffic split into model weights and KV for the baselines, P and its ablations (Section~\ref{sec:res-ablation}). Labels give the KV share of each bar.}
 \label{fig:traffic}
-\end{figure*}
+\end{figure}
 
 \textbf{Traffic.} The tier does what it was designed to do with the KV cache: P removes 98.5--99.1\% of B1's KV traffic to DRAM. With M2 compressing the KV to 0.28$\times$ its FP16 size, a 64\,MiB scratchpad holds $\sim$2{,}080 tokens, nearly the whole context of our traces (Table~\ref{tab:traces}), so almost every KV read is served on chip. Total DRAM traffic, however, falls by only 6.9--7.8\%. At these context lengths the model's weights make up 92--93\% of B1's DRAM traffic, because every decode pass streams all 2.01\,GB of them, and the tier does not touch weight traffic.
 
 \textbf{Latency.} P shortens the runs by 6.1--9.7\%, and all of the gain is in decode. Prefill time is essentially unchanged (46.6\,s for both B1 and P on the iGPU), because prefill is limited by compute, not by the KV bytes it reads. As a result, P does not improve TTFT: the average stays within 1\,ms of B1 on the iGPU and RTX 4060 and improves by only 0.7\% on the CPU. On the iGPU, P's TTFT is 0.7\,ms higher than B1's because of the scratchpad refills after M3 gates it (Section~\ref{sec:res-ablation}). Decode, which takes 81\% of B1's simulated time on the iGPU, falls from 199.7\,s to 177.8\,s.
 
 \textbf{Energy.} P uses 5.3--7.9\% less energy than B1. These savings are smaller than the traffic savings because, in our model, most of the energy is not spent moving data. Chip static power and DRAM background power make up 54\% of B1's energy on the RTX 4060 and 73--78\% on the iGPU and CPU. As a result, most of P's saving comes from finishing sooner: on the iGPU, the background energy saved by the shorter run accounts for 118\,J of the 151\,J gross reduction, cutting DRAM traffic saves 34\,J, and the scratchpad's leakage gives back 17\,J (Figure~\ref{fig:waterfall}). Section~\ref{sec:res-ablation} shows which mechanisms these savings come from.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.736\columnwidth, trim=10.8 367.2 763.2 43.2, clip]{energy_waterfall_igpu.png}\\[2pt]
+\includegraphics[width=0.1331\columnwidth, trim=0.0 25.2 1001.5 118.8, clip]{energy_waterfall_igpu.png}%
+\includegraphics[width=0.8669\columnwidth, trim=382.3 25.2 345.2 118.8, clip]{energy_waterfall_igpu.png}
+\caption{Where P's energy saving over B1 comes from on the iGPU trace, with nominal energy constants (B1 1{,}803\,J to P 1{,}671\,J). ``Shorter runtime'' is chip static and DRAM background power times the time saved; ``Other'' merges SRAM traffic, codec, compute, tool gaps and refills.}
+\label{fig:waterfall}
+\end{figure}
 
 \subsection{Ablation Studies}
 \label{sec:res-ablation}
@@ -363,19 +402,26 @@ P (oracle)   & 7.31 & 8.86 & 5.35 & 6.08 & 7.92 & 9.74 \\
 
 D1 is where M3 acts. M3 gated the scratchpad in 68 of 91 gaps on the iGPU, 72 of 87 on the RTX 4060 and 53 of 99 on the CPU, since the median gap is close to the $\sim$0.4\,s break-even (Section~\ref{sec:m3}). Compared with P$-$M3, gating cuts gap energy by 2.1\,J (8\%) on the iGPU in awake mode and by 67\% in pasr mode, where the scratchpad's leakage is a larger share of a much smaller gap energy. Gating has a cost in latency, since every refill delays the next step: the refills add 98\,ms in total to the iGPU run, 39\,ms to the RTX 4060 and 139\,ms to the CPU, $\sim$1.4\,ms per gated gap. The net effect of M3 on total energy is therefore 0.03--0.13\%, because tool gaps are short and the gap energy that M3 can change is small next to the energy spent computing. The EWMA predictor is not the limit: P with the oracle changes the gate decisions in 4--5 gaps per trace and the total energy by at most 0.4\,J.
 
-\begin{figure}[t]
+% \begin{figure}[t]
+% \centering
+% \includegraphics[width=\columnwidth]{m3_decisions.png}
+% \caption{M3's D1+D2 decision for every tool gap in each trace, with the EWMA and oracle gap predictors, in awake and pasr DRAM modes. D2 chose KEEP in every gap.}
+% \label{fig:m3}
+% \end{figure}
+
+\begin{figure}[H]
 \centering
-\includegraphics[width=\columnwidth]{m3_decisions.png}
+\includegraphics[width=\columnwidth, trim=0.0 21.6 38.4 40.8, clip]{m3_decisions.png}
 \caption{M3's D1+D2 decision for every tool gap in each trace, with the EWMA and oracle gap predictors, in awake and pasr DRAM modes. D2 chose KEEP in every gap.}
 \label{fig:m3}
 \end{figure}
 
-\begin{figure*}[t]
-\centering
-\includegraphics[width=\textwidth]{energy_waterfall_igpu.png}
-\caption{Where P's energy saving over B1 comes from on the iGPU trace, under pessimistic, nominal and optimistic energy constants. ``Shorter runtime'' is chip static and DRAM background power times the time saved.}
-\label{fig:waterfall}
-\end{figure*}
+% \begin{figure*}[t]
+% \centering
+% \includegraphics[width=\textwidth]{energy_waterfall_igpu.png}
+% \caption{Where P's energy saving over B1 comes from on the iGPU trace, under pessimistic, nominal and optimistic energy constants. ``Shorter runtime'' is chip static and DRAM background power times the time saved.}
+% \label{fig:waterfall}
+% \end{figure*}
 
 \subsection{Design Space Analysis}
 \input{figures/m1_sweep_cpu_codec_sram}
@@ -430,6 +476,7 @@ These results show that our conclusions hold over the range of energy constants 
 Agent workloads on edge SoCs are treated as standard DRAM traffic, which wastes battery energy and DRAM bandwidth. Our design introduced a new memory tier with a scratchpad to hold the KV cache, a hardware codec to compress KV entries, and a tier controller to manage the KV cache during tool gaps. Our model predicts that the tier reduces KV DRAM traffic by 98.5--99.1\%, saves 5.3--7.9\% energy, and saves 6.1--9.7\% time compared with llama.cpp's prefix caching. At our context lengths (max $\sim$2.5k tokens), the weights dominate DRAM traffic, so most energy savings come from finishing tasks sooner rather than moving fewer bytes. We expect gains to grow with context length since KV entries become a larger share of DRAM traffic. In the future we would like to investigate longer contexts, multi-agent workloads, and an RTL implementation.
 
 \section{Artifacts}
+All code, measurements and traces are available at \url{https://github.com/palsreejib/edge-kvtier}. The repository contains: the ReAct agent harness used to record traces (\texttt{agent/}); the raw \texttt{llama-bench} and slot save/restore measurements (\texttt{bench/results/raw/}); the recorded agent traces for all three platforms (\texttt{traces/raw/}); the analytical model, platform fitting and trace simulator (\texttt{model/}), with unit tests (\texttt{tests/}); and the scripts that produce every table and figure in Section~5 (\texttt{analysis/}), with their outputs in \texttt{results/}. After installing dependencies with \texttt{uv sync}, \texttt{python -m model.platform\_fit} refits the constants in Table~\ref{tab:platform-params} and writes the calibration errors in Table~\ref{tab:calibration}; \texttt{analysis/run\_all.py} reproduces the overall results and ablations; and \texttt{scratchpad\_sweep.py}, \texttt{codec\_sweep.py} and \texttt{energy\_robustness.py} reproduce Figures~\ref{fig:sp-sweep}, \ref{fig:codec-sweep} and \ref{fig:energy-ranking}. All measurements used llama.cpp build b11889 and Llama-3.2-3B-Instruct Q4\_K\_M.
 
 %% ---------------------------------------------------------------------
 %% CITATIONS: write \cite{key} in the text (prints [n]). Several: \cite{a,b}.
