@@ -9,6 +9,8 @@
 %  Est. = estimated from the cited work, Asm. = assumption.
 % =====================================================================
 
+\begingroup
+\setlength{\intextsep}{6pt}   % less space above/below this in-text table
 \begin{table*}[t]
 \centering
 \small
@@ -42,7 +44,10 @@ Prefill chunk                 & \multicolumn{3}{c}{512 tokens} & \cite{llamacpp}
 \bottomrule
 \end{tabular}
 \end{table*}
+\endgroup
 
+\begingroup
+\setlength{\intextsep}{6pt}   % less space above/below this in-text table
 \begin{table*}[t]
 \centering
 \small
@@ -71,3 +76,4 @@ HW codec energy overhead      & \multicolumn{3}{c}{2$\times$} & Est.~\cite{dally
 \bottomrule
 \end{tabular}
 \end{table*}
+\endgroup
